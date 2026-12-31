@@ -89,7 +89,7 @@ LOW_STOCK_THRESHOLD = 2
 # Qamify API settings
 QAMIFY_BASE_URL = "https://api.qamify.co"
 QAMIFY_BALANCE_PATH = os.environ.get("QAMIFY_BALANCE_PATH", "/v1/balance").strip()
-USD_INR_RATE = Decimal(os.environ.get("USD_INR_RATE", "105"))
+USD_INR_RATE = Decimal(os.environ.get("USD_INR_RATE", "103"))
 LOW_BALANCE_USD = Decimal("5.00")
 
 # === SUPPORT & POLICY ===
@@ -4949,10 +4949,23 @@ async def send_chunks(update: Update, lines: list[str], parse_mode: str | None =
 
 
 # === PUBLIC COMMANDS ===
+def approx_usdt_text(price_inr: int) -> str:
+    """Approx USDT for an INR price at the current rate (ceiling to cents,
+    matching the base of the exact unique amount shown at checkout)."""
+    try:
+        rate = usdt_inr_rate()
+    except Exception:
+        rate = USD_INR_RATE if USD_INR_RATE > 0 else Decimal("103")
+    amt = (Decimal(int(price_inr)) / rate).quantize(
+        Decimal("0.01"), rounding="ROUND_CEILING")
+    return format(amt.normalize(), "f")
+
+
 def build_product_markup(
     info: dict,
     is_admin_user: bool = False,
     include_popup_btn: bool = False,
+    user_id: int = 0,
 ) -> InlineKeyboardMarkup:
     source = info["source"]
     item_id = info["id"]
@@ -4982,17 +4995,22 @@ def build_product_markup(
     rows.append(
         [
             make_btn(
+                f"Pay {approx_usdt_text(info['price_inr'])} USDT",
+                callback_data=f"pay:usdt:{source}:{item_id}",
+                style="primary",
+            ),
+            make_btn(
                 f"Pay ₹{info['price_inr']} UPI",
                 callback_data=f"pay:upi:{source}:{item_id}",
                 style="success",
             ),
-            make_btn(
-                "Pay USDT",
-                callback_data=f"pay:usdt:{source}:{item_id}",
-                style="primary",
-            ),
         ]
     )
+    # Wallet always visible, even at ₹0, so resellers discover top-up.
+    _wallet_bal = get_user_credit(user_id) if user_id else 0
+    rows.append([make_btn(
+        f"💳 Tirupati Wallet · ₹{_wallet_bal}",
+        callback_data="wallet", style="primary", wide=True)])
     rows.append([make_btn(back_label, callback_data=back_cb, style="danger")])
     if is_admin_user:
         admin_row = [make_btn("📤 Share Card", callback_data=f"sh_item:{source}:{item_id}")]
@@ -5045,18 +5063,23 @@ async def send_product_card(
     info: dict,
     context: ContextTypes.DEFAULT_TYPE,
     is_admin_user: bool = False,
+    user_id: int = 0,
 ) -> None:
+    # Private chats: chat_id is the buyer's user id, so wallet balance
+    # can be shown even when callers do not pass user_id explicitly.
+    if not user_id and isinstance(chat_id, int) and chat_id > 0:
+        user_id = chat_id
     source = info["source"]
     item_id = info["id"]
 
     # 1. Primary view: Qamify-style native in-chat Rich Message (7-row table, collapsed About)
-    rich_markup = build_product_markup(info, is_admin_user=is_admin_user, include_popup_btn=False)
+    rich_markup = build_product_markup(info, is_admin_user=is_admin_user, include_popup_btn=False, user_id=user_id)
     rich_ok = await send_rich_product_card(chat_id, info, rich_markup)
     if rich_ok:
         return
 
     # 2. Fallback: Clean photo + concise header + Mini App popup button (no clunky pink quote box)
-    fallback_markup = build_product_markup(info, is_admin_user=is_admin_user, include_popup_btn=True)
+    fallback_markup = build_product_markup(info, is_admin_user=is_admin_user, include_popup_btn=True, user_id=user_id)
     caption = build_product_fallback_caption(info)
     sent = None
     photo_src = str(info.get("image_url") or "").strip()
@@ -5149,6 +5172,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     info,
                     context,
                     is_admin_user=(update.effective_user.id == ADMIN_ID),
+                    user_id=update.effective_user.id,
                 )
             else:
                 markup = InlineKeyboardMarkup(
@@ -6441,7 +6465,7 @@ async def cmd_testrich(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     photo_kind = (
         "none" if not photo_src else ("https_url" if photo_src.startswith(("https://", "http://")) else "tg_file_id")
     )
-    markup = build_product_markup(target_info, is_admin_user=True, include_popup_btn=False)
+    markup = build_product_markup(target_info, is_admin_user=True, include_popup_btn=False, user_id=ADMIN_ID)
     ok, diag = await send_rich_product_card_debug(update.message.chat_id, target_info, markup)
 
     lines = [
@@ -8279,6 +8303,7 @@ async def handle_buy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         info,
         context,
         is_admin_user=(query.from_user.id == ADMIN_ID),
+        user_id=query.from_user.id,
     )
     if prev_msg_id:
         fire_and_forget(cleanup_msg(context.bot, prev_chat_id, prev_msg_id, True))
@@ -8399,7 +8424,8 @@ async def initiate_payment(
     elif credit_available > 0:
         credit_line = f"💳 Tirupati Wallet available: <b>₹{credit_available}</b> — tap below to use it.\n"
     else:
-        credit_line = ""
+        credit_line = ("💳 Tirupati Wallet: <b>₹0</b> — top up with crypto "
+                       "from the Wallet menu for instant checkout next time.\n")
     credit_rows = []
     if credit_inr:
         credit_rows.append([make_btn(
@@ -10332,7 +10358,7 @@ def usdt_inr_rate() -> Decimal:
             return r
     except Exception:
         pass
-    return USD_INR_RATE if USD_INR_RATE > 0 else Decimal("105")
+    return USD_INR_RATE if USD_INR_RATE > 0 else Decimal("103")
 
 
 def binance_unique_amount(payable_inr: int, rate: Decimal,
@@ -10673,13 +10699,13 @@ async def cmd_setrate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if len(args) < 2:
         await update.message.reply_text(
             f"Current USDT rate: ₹{usdt_inr_rate()}/USDT\n"
-            "Set with /setrate 105")
+            "Set with /setrate 103")
         return
     try:
         rate = Decimal(args[1])
         assert rate > 0
     except Exception:
-        await update.message.reply_text("Usage: /setrate 105")
+        await update.message.reply_text("Usage: /setrate 103")
         return
     await db_set_setting("usdt_inr_rate", str(rate))
     await update.message.reply_text(f"✅ USDT rate set: ₹{rate}/USDT")
@@ -11036,7 +11062,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         <input id="f_cost_inr" type="number" min="0" max="100000" placeholder="Auto-filled for Qamify">
       </div>
     </div>
-    <div class="hint" id="marginPreview">Landing cost auto-calculates at $1 = ₹105 for Qamify items.</div>
+    <div class="hint" id="marginPreview">Landing cost auto-calculates at $1 = ₹103 for Qamify items.</div>
 
     <label for="f_usdt">USDT Price (optional)</label>
     <input id="f_usdt" placeholder="e.g. 2.50">
@@ -11479,7 +11505,7 @@ function renderAll(){
     const valBadge = it.validity ? `<span class="badge">${esc(it.validity)}</span>` : "";
     const accBadge = it.account_type ? `<span class="badge">${esc(it.account_type)}</span>` : "";
     const icBadge = it.icon_id ? `<span class="badge bb">Icon</span>` : "";
-    const rateCard = Number(STATE.data?.usd_inr_rate || 105);
+    const rateCard = Number(STATE.data?.usd_inr_rate || 103);
     const qUsdNum = Number(it.q_cost_usd || 0);
     const effCostInr = it.source==="q" && qUsdNum > 0
       ? Math.round(qUsdNum * rateCard)
@@ -11635,7 +11661,7 @@ function openItemModal(item=null){
   $("f_name").value = item ? item.name : "";
   $("f_short").value = item ? item.short_label : "";
   $("f_price").value = item ? item.price_inr : "";
-  const rate = Number(STATE.data?.usd_inr_rate || 105);
+  const rate = Number(STATE.data?.usd_inr_rate || 103);
   let autoCost = item ? Number(item.cost_inr || 0) : 0;
   if (item && item.source === "q" && (!autoCost || autoCost <= 0)) {
     const usd = Number(item.q_cost_usd || 0);
@@ -11671,7 +11697,7 @@ function openItemModal(item=null){
 
 function updateMarginPreview(){
   const srcVal = $("f_source").value;
-  const rate = Number(STATE.data?.usd_inr_rate || 105);
+  const rate = Number(STATE.data?.usd_inr_rate || 103);
   const price = Number($("f_price").value || 0);
   let cost = Number($("f_cost_inr").value || 0);
   let qUsd = 0;
@@ -12063,7 +12089,7 @@ $("qList").addEventListener("click", e => {
   $("f_id").value = pid;
   $("f_name").value = qp ? qp.name : "";
   $("f_short").value = qp ? qp.name.slice(0, 20) : "";
-  const rate = Number(STATE.data?.usd_inr_rate || 105);
+  const rate = Number(STATE.data?.usd_inr_rate || 103);
   if(qp && qp.unit_price){
     const usd = Number(qp.unit_price);
     $("f_cost_inr").value = String(Math.round(usd * rate));
@@ -13126,8 +13152,8 @@ function render() {
   const descText = (ITEM.desc || '').trim() || 'Delivered directly in this Telegram chat after payment verification.';
   const barHtml = ITEM.in_stock
     ? '<div class="buy-inner">' +
+        '<button id="btnUsdt" class="btn-pay btn-usdt" type="button">Pay ' + esc(ITEM.usdt) + ' USDT</button>' +
         '<button id="btnUpi" class="btn-pay btn-upi" type="button">Pay ₹' + esc(ITEM.price_inr) + ' UPI</button>' +
-        '<button id="btnUsdt" class="btn-pay btn-usdt" type="button">Pay USDT</button>' +
       '</div>'
     : '<div class="buy-inner">' +
         '<button class="btn-pay btn-oos" type="button" disabled>Currently Sold Out</button>' +
@@ -13140,6 +13166,7 @@ function render() {
     '<div class="wrap">' +
       '<div id="alertBox" class="hide"></div>' +
       '<div class="card">' +
+        '<div id="walletLine" class="hint">💳 Tirupati Wallet · ₹0</div>' +
         '<span class="cat-tag">' + esc(ITEM.cat_label) + '</span>' +
         '<h1 class="title">' + esc(ITEM.name) + '</h1>' +
         '<div class="price-row">' +
@@ -13186,6 +13213,10 @@ function render() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({initData: tg.initData}),
     }).then(function(r){ return r.json(); }).then(function(d){
+      if (d && typeof d.wallet_balance_inr !== 'undefined') {
+        var wl = document.getElementById('walletLine');
+        if (wl) wl.textContent = '💳 Tirupati Wallet · ₹' + d.wallet_balance_inr;
+      }
       if (d && d.is_admin) {
         document.getElementById('adminBox').classList.remove('hide');
         if (d.channel_connected) {
@@ -13298,7 +13329,8 @@ def _build_webapp_item_payload(source: str, item_id: str) -> dict:
         "name": str(it["name"]).strip(),
         "cat_label": cat_label,
         "price_inr": int(it["price_inr"]),
-        "usdt": str(it.get("usdt_price") or "").strip(),
+        "usdt": approx_usdt_text(int(it["price_inr"])),
+        "usdt_rate": str(usdt_inr_rate()),
         "validity": str(it.get("validity") or "").strip(),
         "account_type": str(it.get("account_type") or "").strip(),
         "devices": str(it.get("devices") or "").strip(),
@@ -13420,6 +13452,8 @@ class WebAppCheckHandler(tornado.web.RequestHandler):
                 "ok": True,
                 "is_admin": is_adm,
                 "channel_connected": bool(is_adm and get_channel_target() is not None),
+                "wallet_balance_inr": get_user_credit(int(user["id"])),
+                "wallet_usable_inr": get_available_credit(int(user["id"])),
             },
         )
 
