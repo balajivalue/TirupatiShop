@@ -8917,23 +8917,11 @@ async def initiate_payment(
                 quantity=quantity, unit_price_inr=unit_price_inr,
                 price_inr=price_inr, credit_line=credit_line,
                 credit_inr=credit_inr)
-            sent = None
-            qr_payload = (str(crypto_intent.get("share_link") or "")
-                          or crypto_qr_payload(crypto_intent))
-            qr_png = make_qr_png(qr_payload, binance_logo=True)
-            if qr_png:
-                try:
-                    sent = await bot.send_photo(
-                        chat_id=chat_id, photo=io.BytesIO(qr_png),
-                        caption=msg[:1000], parse_mode=ParseMode.HTML,
-                        reply_markup=markup)
-                except Exception as err:
-                    log.warning("Binance QR send failed: %s", err)
-                    sent = None
-            if sent is None:
-                sent = await bot.send_message(
-                    chat_id=chat_id, text=msg, parse_mode=ParseMode.HTML,
-                    reply_markup=markup)
+            sent = await send_binance_screen(
+                bot, chat_id, crypto_intent, markup, msg,
+                build_binance_rich_html(
+                    crypto_intent, ref=ref, plan_name=safe_name,
+                    quantity=quantity, unit_price_inr=unit_price_inr))
         else:
             if full_credit:
                 amount_line = f"Amount: <b>₹{price_inr}</b>"
@@ -11034,6 +11022,98 @@ def build_binance_pay_caption(intent: dict, ref: str = "",
     return "\n".join(lines)
 
 
+def build_binance_rich_html(intent: dict, ref: str = "",
+                            plan_name: str = "", quantity: int = 1,
+                            unit_price_inr: int = 0,
+                            topup_inr: int = 0) -> str:
+    """Qamify-style rich table grid for Binance Pay screen."""
+    share_link = str(intent.get("share_link") or "")
+    memo = str(intent.get("memo") or "")
+    plain = format_plain_usdt(intent_plain_amount(intent))
+    parts = ["<h3>💳 BINANCE PAY</h3>"]
+    if topup_inr:
+        parts.append(f"<p>Wallet top-up: <b>₹{topup_inr}</b></p>")
+    elif plan_name:
+        parts.append(
+            f"<p>Plan: <b>{escape(plan_name)}</b> · Qty: <b>{quantity}</b>"
+            + (f" × ₹{unit_price_inr}" if unit_price_inr else "") + "</p>")
+    if ref:
+        parts.append(f"<p>Ref: <code>{escape(ref)}</code></p>")
+    parts.append(
+        "<table>"
+        f"<tr><td>Amount</td><td><b>{escape(plain)} USDT</b></td>"
+        f"<td>Memo</td><td>{escape(memo)}</td></tr>"
+        f"<tr><td>Pay ID</td><td>{escape(str(BINANCE_PAY_ID))}</td>"
+        "<td>Expires</td><td>30 min</td></tr>"
+        "</table>")
+    if share_link:
+        parts.append(
+            "<p>👉 Tap <b>Open in Binance app &amp; pay</b> — the amount "
+            "and memo are already filled in. Just confirm.</p>"
+            "<p>✅ Your order arrives here automatically.</p>"
+            "<p><i>Forgot the memo? Tap <b>Submit / Change ID</b> and "
+            "send your Binance Order ID.</i></p>")
+    else:
+        parts.append(
+            "<p>Open Binance app → Pay → Send → paste Pay ID, pay "
+            f"<code>{escape(plain)}</code> <b>USDT</b> and add memo "
+            f"<code>{escape(memo)}</code> as the note (or scan QR).</p>"
+            "<p>✅ Verified &amp; delivered automatically, usually "
+            "within a minute.</p>")
+    return "".join(parts)
+
+
+async def send_binance_screen(bot, chat_id: int, intent: dict, markup,
+                              fallback_caption: str, rich_html: str):
+    """QR + rich table grid in one message; monospace photo fallback.
+    Uploads QR once to get a file_id for the rich media reference,
+    deletes the upload, then sends rich. Any failure falls back to
+    photo+caption, then plain text. Returns sent message-like object."""
+    qr_payload = (str(intent.get("share_link") or "")
+                  or crypto_qr_payload(intent))
+    qr_png = make_qr_png(qr_payload, binance_logo=True)
+    if qr_png:
+        try:
+            upload = await bot.send_photo(
+                chat_id=chat_id, photo=io.BytesIO(qr_png))
+            file_id = upload.photo[-1].file_id
+            try:
+                await bot.delete_message(chat_id=chat_id,
+                                         message_id=upload.message_id)
+            except Exception:
+                pass
+            rich_msg = {
+                "html": '<img src="tg://photo?id=qr_img">' + rich_html,
+                "media": [{"id": "qr_img",
+                           "media": {"type": "photo", "media": file_id}}],
+            }
+            res = await get_tg_http_client().post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendRichMessage",
+                json={"chat_id": chat_id, "rich_message": rich_msg,
+                      "reply_markup": markup.to_dict()})
+            body = res.json()
+            if res.status_code == 200 and body.get("ok"):
+                result = body.get("result") or {}
+                return _SimpleNamespace(
+                    chat_id=chat_id,
+                    message_id=int(result.get("message_id") or 0))
+            log.warning("Binance rich table failed HTTP %s %s — photo fallback",
+                        res.status_code,
+                        str(body.get("description") or body)[:200])
+        except Exception as err:
+            log.warning("Binance rich screen failed: %s — photo fallback", err)
+        try:
+            return await bot.send_photo(
+                chat_id=chat_id, photo=io.BytesIO(qr_png),
+                caption=fallback_caption[:1000], parse_mode=ParseMode.HTML,
+                reply_markup=markup)
+        except Exception as err:
+            log.warning("Binance QR send failed: %s", err)
+    return await bot.send_message(
+        chat_id=chat_id, text=fallback_caption,
+        parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
 async def create_crypto_intent(kind: str, buyer_id: int, payable_inr: int,
                                ref: str = "", network: str = "binance") -> dict:
     async with _crypto_lock:
@@ -11434,51 +11514,70 @@ def crypto_qr_payload(intent: dict) -> str:
             + (f"\nMemo: {memo}" if memo else ""))
 
 
-def _overlay_binance_logo(png: bytes) -> bytes:
-    """Centre Binance-style yellow/black diamond logo on QR.
-    Conservative ~20% centre patch; QR uses error level H so it
-    stays decodable. Any failure returns original PNG."""
-    try:
-        from PIL import Image, ImageDraw
-        img = Image.open(io.BytesIO(png)).convert("RGB")
-        w, h = img.size
-        patch = int(min(w, h) * 0.22)
-        x0, y0 = (w - patch) // 2, (h - patch) // 2
-        d = ImageDraw.Draw(img)
-        d.rounded_rectangle([x0, y0, x0 + patch, y0 + patch],
-                            radius=patch // 6, fill=(255, 255, 255))
-        cx, cy = w // 2, h // 2
-        yellow, black = (240, 185, 11), (0, 0, 0)
-        # black disc behind diamonds for contrast
-        r = patch // 2 - 4
-        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=black)
-        def diamond(cx_, cy_, size):
-            d.polygon([(cx_, cy_ - size), (cx_ + size, cy_),
-                       (cx_, cy_ + size), (cx_ - size, cy_)], fill=yellow)
-        diamond(cx, cy, patch // 5)
-        off, small = int(patch * 0.30), max(3, patch // 11)
-        for dx, dy in ((0, -off), (0, off), (-off, 0), (off, 0)):
-            diamond(cx + dx, cy + dy, small)
-        out = io.BytesIO()
-        img.save(out, format="PNG")
-        return out.getvalue()
-    except Exception as err:
-        log.warning("QR logo overlay skipped: %s", err)
-        return png
+def _png_encode_rgb(rows: list[bytearray], width: int, height: int) -> bytes:
+    """Minimal pure-python PNG encoder (no Pillow dependency)."""
+    import binascii
+    import struct
+    import zlib
+    raw = b"".join(b"\x00" + bytes(r) for r in rows)
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", binascii.crc32(tag + data) & 0xFFFFFFFF))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
 
 
 def make_qr_png(payload: str, binance_logo: bool = False) -> bytes | None:
+    """Big QR rendered pure-python from segno matrix; optional Binance
+    logo centre drawn pixel-wise. No Pillow needed. Error level H
+    keeps logo QR decodable."""
     try:
         import segno
     except ImportError:
         log.warning("segno not installed — QR skipped (add segno to requirements)")
         return None
     try:
-        buf = io.BytesIO()
-        # Big QR, high error correction (logo centre safe).
-        segno.make(payload, error="h").save(buf, kind="png", scale=12, border=2)
-        png = buf.getvalue()
-        return _overlay_binance_logo(png) if binance_logo else png
+        matrix = [bytes(r) for r in segno.make(payload, error="h").matrix]
+        n = len(matrix)
+        scale, border = 12, 2
+        size = (n + border * 2) * scale
+        black, white = (0, 0, 0), (255, 255, 255)
+        rows: list[bytearray] = []
+        for y in range(size):
+            my = y // scale - border
+            row = bytearray()
+            for x in range(size):
+                mx = x // scale - border
+                dark = 0 <= my < n and 0 <= mx < n and matrix[my][mx]
+                row += bytes(black if dark else white)
+            rows.append(row)
+        if binance_logo:
+            patch = int(size * 0.22)
+            x0 = y0 = (size - patch) // 2
+            cx = cy = size // 2
+            radius = patch // 6
+            disc_r = patch // 2 - 4
+            yellow = (240, 185, 11)
+            def _in_diamond(px, py, dcx, dcy, dsize):
+                return abs(px - dcx) + abs(py - dcy) <= dsize
+            off, small = int(patch * 0.30), max(3, patch // 11)
+            for y in range(y0, y0 + patch):
+                for x in range(x0, x0 + patch):
+                    # white rounded patch
+                    qx = min(max(x, x0 + radius), x0 + patch - radius)
+                    qy = min(max(y, y0 + radius), y0 + patch - radius)
+                    if (x - qx) ** 2 + (y - qy) ** 2 > radius ** 2:
+                        continue
+                    color = white
+                    if (x - cx) ** 2 + (y - cy) ** 2 <= disc_r ** 2:
+                        color = black
+                    if _in_diamond(x, y, cx, cy, patch // 5) or any(
+                            _in_diamond(x, y, cx + dx, cy + dy, small)
+                            for dx, dy in ((0, -off), (0, off), (-off, 0), (off, 0))):
+                        color = yellow
+                    rows[y][x * 3:x * 3 + 3] = bytes(color)
+        return _png_encode_rgb(rows, size, size)
     except Exception as err:
         log.warning("QR generation failed: %s", err)
         return None
@@ -11706,17 +11805,12 @@ async def handle_topup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             make_btn("❌ Cancel", callback_data="wallet", style="danger"),
         ])
         markup = InlineKeyboardMarkup(rows)
-        qr_png = make_qr_png(crypto_qr_payload(intent), binance_logo=True)
         await query.answer()
-        if qr_png and query.message:
-            try:
-                await context.bot.send_photo(
-                    chat_id=query.message.chat_id, photo=io.BytesIO(qr_png),
-                    caption=text[:1000], parse_mode=ParseMode.HTML,
-                    reply_markup=markup)
-                return
-            except Exception as err:
-                log.warning("Topup QR send failed: %s", err)
+        if query.message:
+            await send_binance_screen(
+                context.bot, query.message.chat_id, intent, markup, text,
+                build_binance_rich_html(intent, topup_inr=amount))
+            return
         await edit_or_reply(query, text, markup)
         return
     rate = intent["rate"]
