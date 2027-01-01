@@ -104,7 +104,7 @@ LOW_BALANCE_USD = Decimal("5.00")
 
 # === SUPPORT & POLICY ===
 SUPPORT_TG_URL = os.environ.get("SUPPORT_TG_URL", "https://t.me/JayShriKrishna1").strip()
-SUPPORT_WA_URL = os.environ.get("SUPPORT_WA_URL", "").strip()
+SUPPORT_WA_URL = os.environ.get("SUPPORT_WA_URL", "").strip()  # legacy env, ignored: Tirupati support is Telegram only
 
 # === TELEGRAM BOT API 9.4+ BUTTON COLOR & ICON HELPER ===
 _BTN_PARAMS = inspect.signature(InlineKeyboardButton.__init__).parameters
@@ -3378,11 +3378,48 @@ def find_qr_path() -> str | None:
     return None
 
 
+def _valid_button_url(url: str) -> bool:
+    url = str(url or "").strip()
+    if not url or any(ch.isspace() for ch in url):
+        return False
+    parsed = urllib.parse.urlparse(url)
+    return parsed.scheme in ("http", "https", "tg") and bool(parsed.netloc or parsed.path)
+
+
 def contact_buttons() -> list[InlineKeyboardButton]:
-    return [
-        make_btn("Telegram", url=SUPPORT_TG_URL, style="primary"),
-        make_btn("WhatsApp", url=SUPPORT_WA_URL, style="success"),
-    ]
+    # Tirupati support is Telegram only.
+    buttons = []
+    if _valid_button_url(SUPPORT_TG_URL):
+        buttons.append(make_btn("Telegram Support", url=SUPPORT_TG_URL.strip(), style="primary"))
+    # Never return an empty keyboard row (Telegram rejects those too).
+    return buttons or [make_btn("Home", callback_data="home")]
+
+
+async def send_buyer_delivery(bot, buyer_id: int, html_text: str, *, ref: str = "") -> None:
+    """Send delivery HTML; on any failure retry once as plain text, no buttons.
+
+    Raises only if both attempts fail, so callers can release vault keys /
+    open manual chat only after the plain retry also fails.
+    """
+    rows = contact_buttons()
+    markup = InlineKeyboardMarkup([rows]) if rows else None
+    try:
+        await bot.send_message(
+            chat_id=buyer_id, text=html_text,
+            parse_mode=ParseMode.HTML, reply_markup=markup)
+        return
+    except Exception as first_err:
+        log.warning(
+            "Buyer delivery send failed ref=%s buyer=%s: %s: %s; retrying plain text",
+            ref, buyer_id, type(first_err).__name__, first_err)
+    plain = unescape(re.sub(r"<[^>]+>", "", html_text))
+    try:
+        await bot.send_message(chat_id=buyer_id, text=plain)
+    except Exception as retry_err:
+        log.warning(
+            "Buyer delivery plain retry failed ref=%s buyer=%s: %s: %s",
+            ref, buyer_id, type(retry_err).__name__, retry_err)
+        raise
 
 
 def find_logo_path() -> str | None:
@@ -4671,8 +4708,7 @@ def build_orders_text(buyer_id: int) -> str:
 def build_support_html() -> str:
     return (
         "<b>Tirupati Bulk Digital Support</b>\n\n"
-        "Telegram: @JayShriKrishna1\n"
-        "WhatsApp: <code>7385286385</code>\n\n"
+        "Telegram: @JayShriKrishna1\n\n"
         "Share your Order Number (<code>TBD-20261231-1001</code>) or User ID if you need help."
     )
 
@@ -8217,7 +8253,7 @@ async def handle_oos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"Plan: <b>{escape(name)}</b>\n"
         f"Price: <b>₹{price}</b>{credit_note}\n\n"
         "You can pre-book and pay now to reserve your spot in the FIFO queue. "
-        "It will be delivered soon. For any further queries, you can get in touch with @JayShriKrishna1 / WhatsApp."
+        "It will be delivered soon. For any further queries, you can get in touch with @JayShriKrishna1 on Telegram."
     )
     rows = [
         [make_btn(f"⏳ Pre-Book & Pay ₹{price} (UPI)", callback_data=f"prebook:upi:{source}:{item_id}", style="primary")],
@@ -8291,7 +8327,7 @@ async def handle_prebook_pay(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"Plan: <b>{escape(str(it['name']))}</b>\n"
         f"Amount: <b>₹{price}</b> ({method_label})\n\n"
         f"{pay_line}\n\n"
-        "It will be delivered soon. For any further queries, you can get in touch with @JayShriKrishna1 / WhatsApp."
+        "It will be delivered soon. For any further queries, you can get in touch with @JayShriKrishna1 on Telegram."
     )
     await asyncio.gather(
         query.answer("Pre-booking reserved!"),
@@ -10433,12 +10469,7 @@ async def run_qamify_fulfillment(
                     )
                 )
                 await asyncio.gather(
-                    context.bot.send_message(
-                        chat_id=buyer_id,
-                        text=buyer_msg,
-                        parse_mode=ParseMode.HTML,
-                        reply_markup=InlineKeyboardMarkup([contact_buttons()]),
-                    ),
+                    send_buyer_delivery(context.bot, buyer_id, buyer_msg, ref=ref),
                     context.bot.send_message(
                         chat_id=ADMIN_ID, text=admin_msg, parse_mode=ParseMode.HTML
                     ),
@@ -10690,13 +10721,12 @@ async def handle_admin_action(
                         "Thanks for ordering with Tirupati Bulk Digital!"
                     )
                     try:
-                        await context.bot.send_message(
-                            chat_id=buyer_id,
-                            text=buyer_msg,
-                            parse_mode=ParseMode.HTML,
-                            reply_markup=InlineKeyboardMarkup([contact_buttons()]),
-                        )
+                        await send_buyer_delivery(
+                            context.bot, buyer_id, buyer_msg, ref=ref)
                     except Exception as send_err:
+                        log.warning(
+                            "Vault delivery failed ref=%s buyer=%s: %s: %s",
+                            ref, buyer_id, type(send_err).__name__, send_err)
                         # Roll back keys so they are never lost
                         for _r in claimed_rows:
                             await db_release_stock_key(int(_r["id"]))
@@ -11204,18 +11234,19 @@ async def _deliver_paid_order(bot, ref: str) -> None:
                 f"{i + 1}. {r['secret_value']}" if quantity > 1
                 else str(r["secret_value"])
                 for i, r in enumerate(claimed_rows))
+            buyer_msg = (
+                f"<b>✅ Crypto payment verified — order ready!</b>\n"
+                f"Ref: <code>{escape(ref)}</code>\n"
+                f"Plan: <b>{escape(name)}</b> · Qty: <b>{quantity}</b>\n\n"
+                f"<b>Your Key / Code (tap to copy):</b>\n"
+                f"<pre>{escape(key_val)}</pre>\n\n"
+                "Thanks for ordering with Tirupati Bulk Digital!")
             try:
-                await bot.send_message(
-                    chat_id=buyer_id,
-                    text=(f"<b>✅ Crypto payment verified — order ready!</b>\n"
-                          f"Ref: <code>{escape(ref)}</code>\n"
-                          f"Plan: <b>{escape(name)}</b> · Qty: <b>{quantity}</b>\n\n"
-                          f"<b>Your Key / Code (tap to copy):</b>\n"
-                          f"<pre>{escape(key_val)}</pre>\n\n"
-                          "Thanks for ordering with Tirupati Bulk Digital!"),
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=InlineKeyboardMarkup([contact_buttons()]))
-            except Exception:
+                await send_buyer_delivery(bot, buyer_id, buyer_msg, ref=ref)
+            except Exception as send_err:
+                log.warning(
+                    "Vault delivery failed ref=%s buyer=%s: %s: %s",
+                    ref, buyer_id, type(send_err).__name__, send_err)
                 for _r in claimed_rows:
                     await db_release_stock_key(int(_r["id"]))
                 await db_update_order_status(ref, "approved", chat_active=True,
@@ -11237,13 +11268,12 @@ async def _deliver_paid_order(bot, ref: str) -> None:
             return
     await db_update_order_status(ref, "approved", chat_active=True,
                                  chat_stage="need_contact")
-    await bot.send_message(
-        chat_id=buyer_id,
-        text=(f"<b>✅ Crypto payment verified!</b>\nRef: <code>{escape(ref)}</code>\n"
-              f"Plan: <b>{escape(name)}</b>\n\nDelivery is starting right "
-              "here in this chat. Stay tuned!"),
-        parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup([contact_buttons()]))
+    await send_buyer_delivery(
+        bot, buyer_id,
+        f"<b>✅ Crypto payment verified!</b>\nRef: <code>{escape(ref)}</code>\n"
+        f"Plan: <b>{escape(name)}</b>\n\nDelivery is starting right "
+        "here in this chat. Stay tuned!",
+        ref=ref)
     await send_order_chat_card(ctx, buyer_id, ref, name,
                                str(od.get("buyer_details") or "Not provided"),
                                heading="Crypto Paid — Deliver Now")
