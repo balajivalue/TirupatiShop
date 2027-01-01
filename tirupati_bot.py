@@ -5108,28 +5108,25 @@ def build_confirm_view(info: dict, quantity: int, user_id: int = 0):
             f"<i>Wallet short by ₹{total - wallet_usable} — top up or pay "
             "by Binance Pay / BEP20 / UPI below.</i>")
     lines.append("\nChoose payment method:")
+    wallet_btn = (
+        make_btn("💳 Wallet", callback_data=f"pay:wallet:{source}:{item_id}:{quantity}",
+                 style="success")
+        if wallet_usable >= total else
+        make_btn("💳 Wallet", callback_data="wallet"))
     rows = [
-        [make_btn(f"🟡 Binance Pay · {approx_usdt_text(total)} USDT",
+        [make_btn("🟡 Binance Pay",
                   callback_data=f"pay:binance:{source}:{item_id}:{quantity}",
-                  style="primary", wide=True)],
-        [make_btn(f"🔶 USDT · BEP20 · {approx_usdt_text(total)} USDT",
+                  style="primary"),
+         make_btn("🔶 USDT BEP20",
                   callback_data=f"pay:bep20:{source}:{item_id}:{quantity}",
-                  style="primary", wide=True)],
-        [make_btn(f"🇮🇳 UPI · ₹{total}",
+                  style="primary")],
+        [make_btn("🇮🇳 UPI",
                   callback_data=f"pay:upi:{source}:{item_id}:{quantity}",
-                  style="success", wide=True)],
+                  style="success"),
+         wallet_btn],
+        [make_btn("✏️ Change Qty", callback_data=f"buy:{source}:{item_id}"),
+         make_btn("❌ Cancel", callback_data="flat:0", style="danger")],
     ]
-    if wallet_usable >= total:
-        rows.append([make_btn(f"💳 Pay ₹{total} from Tirupati Wallet",
-                              callback_data=f"pay:wallet:{source}:{item_id}:{quantity}",
-                              style="success", wide=True)])
-    else:
-        rows.append([make_btn(f"💳 Wallet short (₹{wallet_bal}) — Top Up",
-                              callback_data="wallet", wide=True)])
-    rows.append([
-        make_btn("✏️ Change Quantity", callback_data=f"buy:{source}:{item_id}"),
-        make_btn("❌ Cancel", callback_data="flat:0", style="danger"),
-    ])
     return "\n".join(lines) + FULL_WIDTH_PAD, InlineKeyboardMarkup(rows)
 
 
@@ -8571,6 +8568,8 @@ def build_payment_markup(method: str, ref: str, source: str, item_id: str,
     (a list of buttons) — conditional rows are appended, never spliced
     inside another row (that nesting crashed Binance Pay in v4)."""
     rows: list[list[InlineKeyboardButton]] = list(credit_rows)
+    if back_label.startswith("◀"):
+        back_label = "◀ Back"
     if method == "binance" and binance_intent and not full_credit:
         # Qamify-style Binance Pay screen.
         share_link = str(binance_intent.get("share_link") or "")
@@ -8582,28 +8581,28 @@ def build_payment_markup(method: str, ref: str, source: str, item_id: str,
         copy_row = []
         if BINANCE_PAY_ID:
             copy_row.append(make_btn(
-                "📋 Copy Binance ID", copy_text=BINANCE_PAY_ID,
+                "📋 Copy ID", copy_text=BINANCE_PAY_ID,
                 style="primary"))
         if memo:
             copy_row.append(make_btn(
-                "📋 Copy memo", copy_text=memo, style="primary"))
+                "📋 Copy Memo", copy_text=memo, style="primary"))
         if copy_row:
             rows.append(copy_row)
         rows.append([
-            make_btn("Submit / Change ID", callback_data=f"paid:{ref}",
+            make_btn("Submit ID", callback_data=f"paid:{ref}",
                      style="success"),
-            make_btn("🔄 Change Payment Method",
+            make_btn("🔄 Change Payment",
                      callback_data=f"qty:{source}:{item_id}:{quantity}",
                      style="primary"),
         ])
-        rows.append([make_btn("🔄 Check Payment Now",
+        rows.append([make_btn("🔄 Check Payment",
                               callback_data=f"cryptock:{ref}",
                               style="success")])
         rows.append([
-            make_btn("Switch to UPI",
+            make_btn("Switch UPI",
                      callback_data=f"pay:upi:{source}:{item_id}:{quantity}",
                      style="primary"),
-            make_btn("Switch to BEP20",
+            make_btn("Switch BEP20",
                      callback_data=f"pay:bep20:{source}:{item_id}:{quantity}",
                      style="primary"),
         ])
@@ -8621,24 +8620,24 @@ def build_payment_markup(method: str, ref: str, source: str, item_id: str,
         rows.append([make_btn("I Have Paid", callback_data=f"paid:{ref}",
                               style="success")])
     else:
-        rows.append([make_btn("🔄 Check Payment Now",
+        rows.append([make_btn("🔄 Check Payment",
                               callback_data=f"cryptock:{ref}", style="success")])
         rows.append([make_btn("I Have Paid (manual check)",
                               callback_data=f"paid:{ref}")])
     if method == "upi":
         rows.append([
-            make_btn("Switch to Binance Pay",
+            make_btn("Switch Binance",
                      callback_data=f"pay:binance:{source}:{item_id}:{quantity}",
                      style="primary"),
             make_btn("Cancel", callback_data="cancel_order", style="danger"),
         ])
     else:
         rows.append([
-            make_btn("Switch to UPI",
+            make_btn("Switch UPI",
                      callback_data=f"pay:upi:{source}:{item_id}:{quantity}",
                      style="primary"),
             make_btn(
-                "Switch to BEP20" if method == "binance" else "Switch to Binance Pay",
+                "Switch BEP20" if method == "binance" else "Switch Binance",
                 callback_data=f"pay:{'bep20' if method == 'binance' else 'binance'}:{source}:{item_id}:{quantity}",
                 style="primary"),
             make_btn("Cancel", callback_data="cancel_order", style="danger"),
@@ -11116,19 +11115,47 @@ def match_binance_tx(intent: dict, txs: list[dict],
 
 
 async def _binance_signed_get(path: str, params: dict):
-    if not BINANCE_API_KEY or not BINANCE_API_SECRET:
+    # Try read-only pair first, then payment pair: env pairing mistakes
+    # (key from one API, secret from another) caused live 400s with no
+    # delivery. Log status+body (never key/secret/signature) so the
+    # exact Binance code (-2015 key/IP, -1022 signature) is visible.
+    pairs = []
+    for label, key, secret in (
+            ("BINANCE_API", BINANCE_API_KEY, BINANCE_API_SECRET),
+            ("PAYMENT_API", PAYMENT_API_KEY, PAYMENT_API_SECRET)):
+        if key and secret and (key, secret) not in [(k, v) for _, k, v in pairs]:
+            pairs.append((label, key, secret))
+    if not pairs:
+        log.warning("Binance history %s skipped: no API key/secret env pair set", path)
         return None
-    q = dict(params)
-    q["timestamp"] = int(time.time() * 1000)
-    q["recvWindow"] = 10000
-    query = urllib.parse.urlencode(q)
-    sig = hmac.new(BINANCE_API_SECRET.encode(), query.encode(),
-                   hashlib.sha256).hexdigest()
-    url = f"{BINANCE_API_BASE}{path}?{query}&signature={sig}"
-    async with httpx.AsyncClient(timeout=20) as client:
-        resp = await client.get(url, headers={"X-MBX-APIKEY": BINANCE_API_KEY})
-        resp.raise_for_status()
-        return resp.json()
+    last_err = None
+    async with httpx.AsyncClient(timeout=15) as client:
+        for label, key, secret in pairs:
+            q = dict(params)
+            q["timestamp"] = int(time.time() * 1000)
+            q["recvWindow"] = 10000
+            query = urllib.parse.urlencode(q)
+            sig = hmac.new(secret.encode(), query.encode(),
+                           hashlib.sha256).hexdigest()
+            url = f"{BINANCE_API_BASE}{path}?{query}&signature={sig}"
+            try:
+                resp = await client.get(url, headers={"X-MBX-APIKEY": key})
+            except Exception as err:
+                last_err = err
+                log.warning("Binance history %s via %s network error: %s",
+                            path, label, type(err).__name__)
+                continue
+            if resp.status_code == 200:
+                if label != "BINANCE_API":
+                    log.warning("Binance history %s succeeded via %s pair — "
+                                "check BINANCE_API_KEY/SECRET env pairing",
+                                path, label)
+                return resp.json()
+            body = (resp.text or "")[:300].replace("\n", " ")
+            log.warning("Binance history %s via %s failed: HTTP %s body=%s",
+                        path, label, resp.status_code, body)
+            last_err = RuntimeError(f"HTTP {resp.status_code} {body}")
+    raise last_err or RuntimeError("Binance history fetch failed")
 
 
 async def fetch_binance_txs(since_ms: int) -> list[dict]:
@@ -11235,7 +11262,8 @@ async def check_binance_payments(bot=None, txs: list[dict] | None = None) -> int
         if not pending:
             return 0
         if txs is None:
-            if not BINANCE_API_KEY or not BINANCE_API_SECRET:
+            if not ((BINANCE_API_KEY and BINANCE_API_SECRET)
+                    or (PAYMENT_API_KEY and PAYMENT_API_SECRET)):
                 return 0
             since_ms = int(min(float(i["created_at"]) for i in pending) * 1000) - 300_000
             txs = await fetch_binance_txs(since_ms)
@@ -11535,25 +11563,25 @@ async def handle_topup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         copy_row = []
         if BINANCE_PAY_ID:
             copy_row.append(make_btn(
-                "📋 Copy Binance ID", copy_text=BINANCE_PAY_ID,
+                "📋 Copy ID", copy_text=BINANCE_PAY_ID,
                 style="primary"))
         if intent.get("memo"):
             copy_row.append(make_btn(
-                "📋 Copy memo", copy_text=str(intent["memo"]),
+                "📋 Copy Memo", copy_text=str(intent["memo"]),
                 style="primary"))
         if copy_row:
             rows.append(copy_row)
         rows.append([
-            make_btn("Submit / Change ID", callback_data="topupid",
+            make_btn("Submit ID", callback_data="topupid",
                      style="success"),
-            make_btn("🔄 Change Payment Method",
+            make_btn("🔄 Change Payment",
                      callback_data=f"topup:{amount}", style="primary"),
         ])
-        rows.append([make_btn("🔄 Check Payment Now",
+        rows.append([make_btn("🔄 Check Payment",
                               callback_data="cryptock:topup",
                               style="success")])
         rows.append([
-            make_btn("◀ Wallet", callback_data="wallet"),
+            make_btn("◀ Back", callback_data="wallet"),
             make_btn("❌ Cancel", callback_data="wallet", style="danger"),
         ])
         markup = InlineKeyboardMarkup(rows)
@@ -11588,7 +11616,7 @@ async def handle_topup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
           "within about a minute after confirmation. Valid 24 hours."
     )
     rows = []
-    rows.append([make_btn("🔄 Check Payment Now", callback_data="cryptock:topup",
+    rows.append([make_btn("🔄 Check Payment", callback_data="cryptock:topup",
                           style="primary")])
     rows.append([make_btn("💳 Wallet", callback_data="wallet")])
     markup = InlineKeyboardMarkup(rows)
@@ -11621,15 +11649,41 @@ async def handle_topup_submit_id(update: Update,
 
 async def handle_cryptock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer("Checking payment…")
-    settled = await check_binance_payments(context.bot)
-    settled += await check_bep20_payments(context.bot)
+    # Answer callback ONCE immediately (Telegram rejects a second answer,
+    # which made this button look dead after a long fetch). Result goes
+    # as a normal message so buyer always sees an outcome.
+    try:
+        await query.answer("Checking payment…")
+    except Exception:
+        pass
+    settled = 0
+    failed = False
+    try:
+        settled = await check_binance_payments(context.bot)
+    except Exception as err:
+        failed = True
+        log.warning("Check Payment Binance failed: %s", type(err).__name__)
+    try:
+        settled += await check_bep20_payments(context.bot)
+    except Exception as err:
+        failed = True
+        log.warning("Check Payment BEP20 failed: %s", type(err).__name__)
     if settled:
-        await query.answer("Payment found and settled ✅", show_alert=True)
+        text = "✅ <b>Payment found and settled.</b> Delivery is on its way above."
+    elif failed:
+        text = ("⚠️ <b>Could not verify with Binance just now.</b>\n"
+                "Your payment is safe if money reached us. Wait 1 minute and "
+                "tap <b>Check Payment</b> again, or tap <b>Submit ID</b> / "
+                "contact support with your Binance Order ID.")
     else:
-        await query.answer(
-            "Not seen yet. Confirmation can take a minute — the bot keeps "
-            "checking automatically.", show_alert=True)
+        text = ("⏳ <b>Not seen yet.</b> Confirmation can take a minute — "
+                "the bot keeps checking automatically. Tap <b>Check Payment</b> "
+                "again shortly, or <b>Submit ID</b> if you already paid.")
+    try:
+        if query.message:
+            await query.message.reply_text(text, parse_mode=ParseMode.HTML)
+    except Exception as err:
+        log.warning("Check Payment reply failed: %s", type(err).__name__)
 
 
 async def cmd_setrate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
