@@ -56,7 +56,7 @@ RESELLER_API_KEY = os.environ["RESELLER_API_KEY"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
 WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 DEMO_MODE = os.environ.get("DEMO_MODE", "false").lower() == "true"
-CHANNEL_ID = ""  # Tirupati has no channel; channel posts hard-off
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "@TirupatiBulkDigital").strip()
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "TirupatiBulkBot").strip().lstrip("@")
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -75,6 +75,9 @@ BINANCE_API_SECRET = os.environ.get("BINANCE_API_SECRET", "").strip()
 BINANCE_API_BASE = os.environ.get("BINANCE_API_BASE", "https://api.binance.com").strip().rstrip("/")
 UPI_ID = os.environ.get("UPI_ID", "").strip()
 BINANCE_PAY_ID = os.environ.get("BINANCE_PAY_ID", "").strip()
+BEP20_USDT_ADDRESS = os.environ.get("BEP20_USDT_ADDRESS", "").strip()
+BSC_RPC_URL = os.environ.get("BSC_RPC_URL", "https://bsc-dataseed.binance.org").strip().rstrip("/")
+BEP20_USDT_CONTRACT = "0x55d398326f99059fF775485246999027B3197955"
 QR_IMAGE_FILES = ("upi_qr.jpg", "upi_qr.jpeg", "upi_qr.png")
 LOGO_IMAGE_FILES = ("logo.png", "logo.jpg", "logo.jpeg")
 SHOP_BANNER_FILES = ("shop_banner.png", "shop_banner.jpg", "shop_banner.jpeg")
@@ -93,7 +96,7 @@ USD_INR_RATE = Decimal(os.environ.get("USD_INR_RATE", "103"))
 LOW_BALANCE_USD = Decimal("5.00")
 
 # === SUPPORT & POLICY ===
-SUPPORT_TG_URL = os.environ.get("SUPPORT_TG_URL", "https://t.me/shreebalaji1").strip()
+SUPPORT_TG_URL = os.environ.get("SUPPORT_TG_URL", "https://t.me/JayShriKrishna1").strip()
 SUPPORT_WA_URL = os.environ.get("SUPPORT_WA_URL", "").strip()
 
 # === TELEGRAM BOT API 9.4+ BUTTON COLOR & ICON HELPER ===
@@ -322,7 +325,23 @@ def _order_defaults(od: dict) -> dict:
     od.setdefault("details_state", "none")
     od.setdefault("buyer_email", "")
     od.setdefault("buyer_mobile", "")
+    try:
+        od["quantity"] = max(1, int(od.get("quantity") or 1))
+    except (TypeError, ValueError):
+        od["quantity"] = 1
+    try:
+        od["unit_price_inr"] = max(0, int(od.get("unit_price_inr") or 0))
+    except (TypeError, ValueError):
+        od["unit_price_inr"] = 0
     return od
+
+
+def order_quantity(od: dict | None) -> int:
+    try:
+        return max(1, int((od or {}).get("quantity") or 1))
+    except (TypeError, ValueError):
+        return 1
+
 
 
 NEEDS_DETAILS_VALUES = ("none", "email", "mobile", "email_or_mobile")
@@ -675,6 +694,8 @@ async def init_storage() -> None:
                     "ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS details_state TEXT NOT NULL DEFAULT 'none'",
                     "ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS buyer_email TEXT NOT NULL DEFAULT ''",
                     "ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS buyer_mobile TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS quantity INTEGER NOT NULL DEFAULT 1",
+                    "ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS unit_price_inr INTEGER NOT NULL DEFAULT 0",
                 ):
                     await conn.execute(_col_sql)
                 await conn.execute(
@@ -1031,7 +1052,7 @@ async def db_upsert_order(od: dict) -> None:
                    "renewal_sent", "abandoned_reminded_at", "review_state",
                    "review_rating", "review_text", "review_at",
                    "review_posted_at", "details_needed", "details_state",
-                   "buyer_email", "buyer_mobile", "delivered_at",
+                   "buyer_email", "buyer_mobile", "delivered_at", "quantity", "unit_price_inr",
                    "cashback_inr", "cashback_campaign_id", "cashback_state"):
             if _k not in od and _existing.get(_k) not in (None, "", 0, 0.0):
                 od[_k] = _existing.get(_k)
@@ -1084,6 +1105,8 @@ async def db_upsert_order(od: dict) -> None:
         "details_state": str(od.get("details_state") or "none")[:20],
         "buyer_email": str(od.get("buyer_email") or "")[:120],
         "buyer_mobile": str(od.get("buyer_mobile") or "")[:20],
+        "quantity": order_quantity(od),
+        "unit_price_inr": max(0, int(od.get("unit_price_inr") or 0)),
     }
     async with _store_lock:
         if _db_pool is not None:
@@ -1100,11 +1123,11 @@ async def db_upsert_order(od: dict) -> None:
                         cat, cashback_inr, cashback_campaign_id, cashback_state,
                         expires_at, validity_days, renewal_sent, abandoned_reminded_at,
                         review_state, review_rating, review_text, review_at, review_posted_at,
-                        details_needed, details_state, buyer_email, buyer_mobile
+                        details_needed, details_state, buyer_email, buyer_mobile, quantity, unit_price_inr
                     ) VALUES (
                         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,
                         $23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,
-                        $34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46
+                        $34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47,$48
                     )
                     ON CONFLICT (ref) DO UPDATE SET
                         buyer_name = CASE WHEN EXCLUDED.buyer_name <> '' THEN EXCLUDED.buyer_name ELSE shop_orders.buyer_name END,
@@ -1141,7 +1164,9 @@ async def db_upsert_order(od: dict) -> None:
                         details_needed = EXCLUDED.details_needed,
                         details_state = EXCLUDED.details_state,
                         buyer_email = EXCLUDED.buyer_email,
-                        buyer_mobile = EXCLUDED.buyer_mobile
+                        buyer_mobile = EXCLUDED.buyer_mobile,
+                        quantity = EXCLUDED.quantity,
+                        unit_price_inr = EXCLUDED.unit_price_inr
                     """,
                     rec["ref"],
                     rec["buyer_id"],
@@ -1189,6 +1214,8 @@ async def db_upsert_order(od: dict) -> None:
                     rec["details_state"],
                     rec["buyer_email"],
                     rec["buyer_mobile"],
+                    rec["quantity"],
+                    rec["unit_price_inr"],
                 )
         _orders_store[rec["ref"]] = rec
         record_user(rec["buyer_id"], rec["buyer_name"], rec["buyer_username"],
@@ -2789,7 +2816,6 @@ async def maybe_prompt_buyer_details(context, user_id: int, order: dict) -> bool
 def price_change_eligible(old_price: int, new_price: int, item: dict,
                           manual: bool = True,
                           now: float | None = None) -> bool:
-    return False  # Tirupati: no channel, no price posts
     if not manual:
         return False
     if not get_bool_setting("ch_price_posts", True):
@@ -3118,6 +3144,20 @@ async def db_claim_stock_key(source: str, item_id: str, order_ref: str, buyer_id
         elif _db_pool is None:
             _save_local_json()
         return claimed
+
+
+async def db_claim_stock_keys(source: str, item_id: str, order_ref: str,
+                              buyer_id: int, quantity: int) -> list[dict]:
+    """Claim quantity keys all-or-none; release all if short."""
+    claimed: list[dict] = []
+    for _ in range(max(1, int(quantity or 1))):
+        row = await db_claim_stock_key(source, item_id, order_ref, buyer_id)
+        if row is None:
+            for r in claimed:
+                await db_release_stock_key(int(r["id"]))
+            return []
+        claimed.append(row)
+    return claimed
 
 
 async def db_release_stock_key(stock_id: int) -> None:
@@ -3449,6 +3489,7 @@ def clear_flow_state_ud(ud: dict) -> None:
     ud.pop("awaiting_custom_msg", None)
     ud.pop("awaiting_buyer_details", None)
     ud.pop("awaiting_review_text", None)
+    ud.pop("awaiting_custom_qty", None)
 
 
 def clear_flow_state(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3605,12 +3646,12 @@ def build_share_caption(info: dict, heading: str = "") -> str:
                     pts.append(s)
         if pts:
             for p in pts[:6]:
-                lines.append(f"🔵 {escape(clip(p, 80))}")
+                lines.append(f"• {escape(clip(p, 80))}")
         else:
-            lines.append("🔵 Active digital plan")
+            lines.append("• Active digital plan")
     else:
-        lines.append("🔵 Active digital plan")
-        lines.append("🔵 Ready for delivery")
+        lines.append("• Active digital plan")
+        lines.append("• Ready for delivery")
 
     lines.append("👇 Tap <b>Buy Now</b> below to order")
     return "\n".join(lines)
@@ -3662,7 +3703,6 @@ async def post_order_to_channel(
     delivery: str,
     buyer_name: str,
 ) -> None:
-    return  # Tirupati: no channel posts
     if DEMO_MODE or not get_bool_setting("ch_auto_orders", True):
         return
     target = get_channel_target()
@@ -3674,7 +3714,7 @@ async def post_order_to_channel(
         f"📦 <b>{escape(clip(item_name, 90))}</b>\n"
         f"💰 Price: <b>₹{int(amount_inr)}</b> · ⚡ {delivery_label(delivery)}\n"
         f"👤 Buyer: {escape(masked)}\n\n"
-        "<i>Instant &amp; trusted digital plans since 2020</i>"
+        "<i>Wholesale prices · Instant delivery · Tirupati Bulk Digital</i>"
         f"{FULL_WIDTH_PAD}"
     )
     markup = InlineKeyboardMarkup(
@@ -3838,6 +3878,42 @@ def build_sales_report(period: str = "today") -> tuple[str, InlineKeyboardMarkup
     return "\n".join(lines) + FULL_WIDTH_PAD, markup
 
 
+async def maybe_post_daily_price_list(bot=None) -> bool:
+    """Once/day morning IST wholesale price list to channel."""
+    if not get_bool_setting("ch_daily_price_list", True):
+        return False
+    target = get_channel_target()
+    notify_bot = bot or (_bot_app_ref.bot if _bot_app_ref is not None else None)
+    if target is None or notify_bot is None:
+        return False
+    now = datetime.now(IST)
+    if now.hour < 9:
+        return False
+    today_key = now.strftime("%Y-%m-%d")
+    if get_setting("last_daily_price_list_date") == today_key:
+        return False
+    if not _catalog_cache:
+        try:
+            await fetch_catalog()
+        except Exception:
+            pass
+    text = build_category_catalog_text()
+    if "No in-stock" in text:
+        return False
+    # Claim first: once-only even if send fails (no double posts).
+    await db_set_setting("last_daily_price_list_date", today_key)
+    markup = InlineKeyboardMarkup([
+        [make_btn("🛒 Buy Now — Open Shop", url=bot_deep_link("shop"), style="success")]
+    ])
+    try:
+        await notify_bot.send_message(chat_id=target, text=text,
+                                      parse_mode=ParseMode.HTML, reply_markup=markup)
+        return True
+    except Exception as err:
+        log.warning("Daily price list post failed: %s", err)
+        return False
+
+
 async def _nightly_sales_loop() -> None:
     while True:
         await asyncio.sleep(55)
@@ -3849,6 +3925,14 @@ async def _nightly_sales_loop() -> None:
             await check_binance_payments()
         except Exception as err:
             log.warning("Binance check error: %s", err)
+        try:
+            await maybe_post_daily_price_list()
+        except Exception as err:
+            log.warning("Daily price list check error: %s", err)
+        try:
+            await check_bep20_payments()
+        except Exception as err:
+            log.warning("BEP20 check error: %s", err)
         try:
             await check_update3_reminders()
         except Exception as err:
@@ -4228,19 +4312,22 @@ def build_flat_list_view(
     demo_tag = " · <b>TEST MODE</b>" if DEMO_MODE else ""
     greeting = f"👋 Hi {escape(clip(first_name, 20))}!\n" if first_name else ""
     page_txt = f" · Page {page + 1}/{total_pages}" if total_pages > 1 else ""
+    welcome = (
+        "🙏 <b>Welcome to Tirupati Bulk Digital</b>" + demo_tag + "\n\n"
+        "Your one-stop wholesale platform for digital subscriptions.\n\n"
+        "• OTT Subscriptions\n"
+        "• AI Tools\n"
+        "• Software\n"
+        "• Music &amp; Streaming\n"
+        "• And much more\n\n"
+        "Wholesale prices. Instant delivery. Stock ready when you are.\n\n"
+        "Tap a product below to see today's rates 👇"
+    )
     if total:
-        body = (
-            f"<i>{in_stock_total} plans in stock · UPI / QR &amp; Binance Pay</i>\n"
-            "Choose a product (price and stock shown):"
-            f"{page_txt}"
-        )
+        body = f"<i>{in_stock_total} plans in stock</i>{page_txt}"
     else:
         body = "<i>No products available right now. Please check back soon.</i>"
-    text = (
-        f"{greeting}<b>🏛 Tirupati Bulk Digital</b>{demo_tag}\n"
-        f"{body}"
-        f"{FULL_WIDTH_PAD}"
-    )
+    text = f"{greeting}{welcome}\n{body}{FULL_WIDTH_PAD}"
 
     rows: list[list[InlineKeyboardButton]] = [
         [b] for b in all_btns[page * ITEMS_PER_PAGE:(page + 1) * ITEMS_PER_PAGE]
@@ -4565,7 +4652,7 @@ def build_orders_text(buyer_id: int) -> str:
 def build_support_html() -> str:
     return (
         "<b>Tirupati Bulk Digital Support</b>\n\n"
-        "Telegram: @shreebalaji1\n"
+        "Telegram: @JayShriKrishna1\n"
         "WhatsApp: <code>7385286385</code>\n\n"
         "Share your Order Number (<code>TBD-20261231-1001</code>) or User ID if you need help."
     )
@@ -4588,6 +4675,7 @@ def build_product_preview_html(info: dict, max_visible: int = 960) -> str:
         price_part += f" ({escape(info['usdt'])} USDT)"
     deliv_part = f"⚡ {delivery_label(info['delivery'])}"
     stock_part = f" · 📦 {escape(info['stock_text'])}" if info.get("stock_text") else ""
+    stock_part += f" · 🛒 Sold {int(info.get('sold_count') or 0)}"
 
     head_lines = [
         f"<b>{escape(info['name'])}</b>",
@@ -4634,7 +4722,7 @@ def _item_sold_count(source: str, item_id: str) -> int:
             and od.get("status") == "delivered"
             and not od.get("demo_mode")
         ):
-            cnt += 1
+            cnt += order_quantity(od)
     return cnt
 
 
@@ -4689,7 +4777,7 @@ def build_product_rich_message(
     stock_val = escape(info["stock_text"]) if info.get("stock_text") else "In stock"
     deliv_val = "Automatic" if info["delivery"] == "auto" else "Manual"
 
-    # Up to 7 rows — NO Sold row, blank optional rows omitted
+    # Sold row shown (resellers asked); blank optional rows omitted
     rows_html = [
         f"<tr><td>🏷️ Price</td><td>{price_val}</td></tr>",
         f"<tr><td>📦 In stock</td><td>{stock_val}</td></tr>",
@@ -4701,6 +4789,7 @@ def build_product_rich_message(
     if info.get("devices"):
         rows_html.append(f"<tr><td>📱 Devices / Quality</td><td>{escape(info['devices'])}</td></tr>")
     rows_html.append(f"<tr><td>✅ Delivery</td><td>{deliv_val}</td></tr>")
+    rows_html.append(f"<tr><td>🛒 Sold</td><td>{int(info.get('sold_count') or 0)}</td></tr>")
     if info.get("warranty"):
         rows_html.append(f"<tr><td>🛡️ Warranty</td><td>{escape(info['warranty'])}</td></tr>")
 
@@ -4723,7 +4812,7 @@ def build_product_rich_message(
         + "".join(about_blocks)
         + "</details>"
     )
-    parts.append("<p>👇 Choose a payment method below to order</p>")
+    parts.append("<p>👇 Choose quantity below to order</p>")
 
     rich_msg: dict = {"html": "".join(parts)}
     if media:
@@ -4862,6 +4951,8 @@ def resolve_item_from_cache(source: str, item_id: str) -> dict | None:
             "stock_text": stock_txt,
             "vault_avail": vst["avail"],
             "vault_total": vst["total"],
+            "stock_max": vst["avail"] if vst["total"] > 0 else None,
+            "sold_count": _item_sold_count("m", str(item_id)),
             "warranty": str(it.get("warranty") or "").strip(),
             "validity": str(it.get("validity") or "").strip(),
             "account_type": str(it.get("account_type") or "").strip(),
@@ -4901,6 +4992,8 @@ def resolve_item_from_cache(source: str, item_id: str) -> dict | None:
         "stock_text": stock_count_text(product),
         "vault_avail": 0,
         "vault_total": 0,
+        "stock_max": (None if product.get("stock_unlimited") else int(product.get("stock") or 0)),
+        "sold_count": _item_sold_count("q", str(product_id)),
         "warranty": warranty,
         "validity": str(it.get("validity") or "").strip(),
         "account_type": str(it.get("account_type") or "").strip(),
@@ -4961,6 +5054,66 @@ def approx_usdt_text(price_inr: int) -> str:
     return format(amt.normalize(), "f")
 
 
+
+def clamp_quantity(info: dict, quantity) -> int:
+    try:
+        q = int(quantity or 1)
+    except (TypeError, ValueError):
+        q = 1
+    q = max(1, q)
+    stock_max = info.get("stock_max")
+    if stock_max is not None:
+        q = min(q, max(1, int(stock_max)))
+    return q
+
+
+def build_confirm_view(info: dict, quantity: int, user_id: int = 0):
+    """Confirm Purchase: qty/unit/total/wallet, then payment options.
+    No API balance, no CC. Same unit price any quantity (no bulk tiers)."""
+    quantity = clamp_quantity(info, quantity)
+    unit = int(info["price_inr"])
+    total = unit * quantity
+    wallet_bal = get_user_credit(user_id) if user_id else 0
+    wallet_usable = get_available_credit(user_id) if user_id else 0
+    source, item_id = info["source"], info["id"]
+    lines = [
+        "<b>🧾 Confirm Purchase</b>",
+        f"Plan: <b>{escape(clip(str(info['name']), 100))}</b>",
+        f"Quantity: <b>{quantity}</b>",
+        f"Unit price: <b>₹{unit}</b> ({approx_usdt_text(unit)} USDT)",
+        f"Total: <b>₹{total}</b> ({approx_usdt_text(total)} USDT)",
+        f"💳 Tirupati Wallet: <b>₹{wallet_bal}</b>",
+    ]
+    if wallet_usable < total:
+        lines.append(
+            f"<i>Wallet short by ₹{total - wallet_usable} — top up or pay "
+            "by Binance Pay / BEP20 / UPI below.</i>")
+    lines.append("\nChoose payment method:")
+    rows = [
+        [make_btn(f"🟡 Binance Pay · {approx_usdt_text(total)} USDT",
+                  callback_data=f"pay:binance:{source}:{item_id}:{quantity}",
+                  style="primary", wide=True)],
+        [make_btn(f"🔶 USDT · BEP20 · {approx_usdt_text(total)} USDT",
+                  callback_data=f"pay:bep20:{source}:{item_id}:{quantity}",
+                  style="primary", wide=True)],
+        [make_btn(f"🇮🇳 UPI · ₹{total}",
+                  callback_data=f"pay:upi:{source}:{item_id}:{quantity}",
+                  style="success", wide=True)],
+    ]
+    if wallet_usable >= total:
+        rows.append([make_btn(f"💳 Pay ₹{total} from Tirupati Wallet",
+                              callback_data=f"pay:wallet:{source}:{item_id}:{quantity}",
+                              style="success", wide=True)])
+    else:
+        rows.append([make_btn(f"💳 Wallet short (₹{wallet_bal}) — Top Up",
+                              callback_data="wallet", wide=True)])
+    rows.append([
+        make_btn("✏️ Change Quantity", callback_data=f"buy:{source}:{item_id}"),
+        make_btn("❌ Cancel", callback_data="flat:0", style="danger"),
+    ])
+    return "\n".join(lines) + FULL_WIDTH_PAD, InlineKeyboardMarkup(rows)
+
+
 def build_product_markup(
     info: dict,
     is_admin_user: bool = False,
@@ -4992,20 +5145,24 @@ def build_product_markup(
     if len(str(info.get("desc") or "")) > 350:
         rows.append([make_btn("📋 View Details",
                               callback_data=f"vdesc:{source}:{item_id}")])
-    rows.append(
-        [
-            make_btn(
-                f"Pay {approx_usdt_text(info['price_inr'])} USDT",
-                callback_data=f"pay:usdt:{source}:{item_id}",
-                style="primary",
-            ),
-            make_btn(
-                f"Pay ₹{info['price_inr']} UPI",
-                callback_data=f"pay:upi:{source}:{item_id}",
-                style="success",
-            ),
-        ]
-    )
+    # Quantity selection before payment: 1 / 2 / 5 / All + Custom.
+    # Same unit price any quantity — no bulk discounts.
+    stock_max = info.get("stock_max")
+    qty_row = []
+    for qv in (1, 2, 5):
+        if stock_max is None or int(stock_max) >= qv:
+            qty_row.append(make_btn(
+                str(qv), callback_data=f"qty:{source}:{item_id}:{qv}",
+                style="primary"))
+    if stock_max is not None and int(stock_max) > 1:
+        qty_row.append(make_btn(
+            f"All ({int(stock_max)})",
+            callback_data=f"qty:{source}:{item_id}:all", style="success"))
+    if qty_row:
+        rows.append([make_btn("Select Quantity:", callback_data=f"buy:{source}:{item_id}")])
+        rows.append(qty_row)
+    rows.append([make_btn("✏️ Custom Quantity",
+                          callback_data=f"qtycust:{source}:{item_id}", wide=True)])
     # Wallet always visible, even at ₹0, so resellers discover top-up.
     _wallet_bal = get_user_credit(user_id) if user_id else 0
     rows.append([make_btn(
@@ -5030,6 +5187,7 @@ def build_product_fallback_caption(info: dict) -> str:
         price_part += f" ({escape(info['usdt'])} USDT)"
     deliv_part = f"⚡ {delivery_label(info['delivery'])}"
     stock_part = f" · 📦 {escape(info['stock_text'])}" if info.get("stock_text") else ""
+    stock_part += f" · 🛒 Sold {int(info.get('sold_count') or 0)}"
     lines = [
         f"<b>{escape(clip(str(info['name']), 120))}</b>",
         f"{price_part} · {deliv_part}{stock_part}",
@@ -6010,6 +6168,7 @@ def build_channel_settings_view() -> tuple[str, InlineKeyboardMarkup]:
     auto_new = get_bool_setting("ch_auto_new_items", True)
     auto_review = get_bool_setting("ch_review_posts", True)
     auto_price = get_bool_setting("ch_price_posts", True)
+    auto_daily = get_bool_setting("ch_daily_price_list", True)
     status = f"<code>{escape(str(target))}</code>" if target is not None else "<b>Not set</b> (add <code>CHANNEL_ID</code> on Render)"
     text = (
         "<b>📢 Channel Auto-Updates</b>\n"
@@ -6019,7 +6178,8 @@ def build_channel_settings_view() -> tuple[str, InlineKeyboardMarkup]:
         f"• Batched restock alerts: <b>{'ON' if auto_rst else 'OFF'}</b>\n"
         f"• Auto-post new items: <b>{'ON' if auto_new else 'OFF'}</b>\n"
         f"• Post 4-5 star customer reviews: <b>{'ON' if auto_review else 'OFF'}</b>\n"
-        f"• Price-change posts (manual panel edits only): <b>{'ON' if auto_price else 'OFF'}</b>\n\n"
+        f"• Price-change posts (manual panel edits only): <b>{'ON' if auto_price else 'OFF'}</b>\n"
+        f"• Daily morning price list: <b>{'ON' if auto_daily else 'OFF'}</b>\n\n"
         "<i>Tip: Add <code>#nobtn</code> to any manual channel post if you want to skip the Buy Now button on that post.</i>"
         f"{FULL_WIDTH_PAD}"
     )
@@ -6065,6 +6225,13 @@ def build_channel_settings_view() -> tuple[str, InlineKeyboardMarkup]:
                     f"Price-Change Posts: {'ON' if auto_price else 'OFF'}",
                     callback_data="ch_tog:ch_price_posts",
                     style="success" if auto_price else "danger",
+                )
+            ],
+            [
+                make_btn(
+                    f"Daily Price List: {'ON' if auto_daily else 'OFF'}",
+                    callback_data="ch_tog:ch_daily_price_list",
+                    style="success" if auto_daily else "danger",
                 )
             ],
         ]
@@ -6142,7 +6309,7 @@ async def handle_channel_tog_cb(update: Update, context: ContextTypes.DEFAULT_TY
         return
     key = query.data.split(":", 1)[1]
     if key not in ("ch_auto_btn", "ch_auto_orders", "ch_auto_restock",
-                   "ch_auto_new_items", "ch_review_posts", "ch_price_posts"):
+                   "ch_auto_new_items", "ch_review_posts", "ch_price_posts", "ch_daily_price_list"):
         await query.answer()
         return
     cur = get_bool_setting(key, True)
@@ -6738,7 +6905,7 @@ async def _relay_buyer_msg_to_admin(
             await db_touch_order(ref)
     except Exception as err:
         log.warning("Failed relaying buyer message for %s: %s", ref, err)
-        await msg.reply_text("Could not send your message right now. Please try again or contact @shreebalaji1.")
+        await msg.reply_text("Could not send your message right now. Please try again or contact @JayShriKrishna1.")
         return
 
     ack_rows: list[list[InlineKeyboardButton]] = []
@@ -7727,6 +7894,8 @@ def build_admin_order_text(od: dict) -> str:
         f"Plan: <b>{escape(clip(str(od.get('item_name') or ''), 110))}</b> ({delivery_label(str(od.get('delivery') or 'manual'))})",
         f"Status: <b>{escape(str(od.get('status') or ''))}</b>"
         + (" · chat open" if od.get("chat_active") else ""),
+        f"Quantity: <b>{order_quantity(od)}</b>"
+        + (f" × ₹{int(od.get('unit_price_inr') or 0)}" if int(od.get('unit_price_inr') or 0) else ""),
         f"Amount: <b>₹{int(od.get('amount_inr') or 0)}</b> · {escape(str(od.get('method') or 'UPI'))}"
         + (f" / {escape(str(od.get('usdt_price')))} USDT" if od.get("usdt_price") else ""),
         f"Buyer: {escape(clip(str(od.get('buyer_name') or 'Customer'), 50))} ({escape(uname)})",
@@ -8032,7 +8201,7 @@ async def handle_oos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"Plan: <b>{escape(name)}</b>\n"
         f"Price: <b>₹{price}</b>{credit_note}\n\n"
         "You can pre-book and pay now to reserve your spot in the FIFO queue. "
-        "It will be delivered soon. For any further queries, you can get in touch with @shreebalaji1 / WhatsApp."
+        "It will be delivered soon. For any further queries, you can get in touch with @JayShriKrishna1 / WhatsApp."
     )
     rows = [
         [make_btn(f"⏳ Pre-Book & Pay ₹{price} (UPI)", callback_data=f"prebook:upi:{source}:{item_id}", style="primary")],
@@ -8106,7 +8275,7 @@ async def handle_prebook_pay(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"Plan: <b>{escape(str(it['name']))}</b>\n"
         f"Amount: <b>₹{price}</b> ({method_label})\n\n"
         f"{pay_line}\n\n"
-        "It will be delivered soon. For any further queries, you can get in touch with @shreebalaji1 / WhatsApp."
+        "It will be delivered soon. For any further queries, you can get in touch with @JayShriKrishna1 / WhatsApp."
     )
     await asyncio.gather(
         query.answer("Pre-booking reserved!"),
@@ -8311,6 +8480,57 @@ async def handle_buy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         fire_and_forget(cleanup_msg(context.bot, old_target[0], old_target[1], False))
 
 
+
+async def handle_quantity_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    record_user_from_tg(query.from_user)
+    parts = (query.data or "").split(":")
+    # qty:source:item:1|2|5|all  or  qtycust:source:item
+    if parts[0] == "qtycust":
+        _, source, item_id = parts[:3]
+        info = await resolve_item(source, item_id)
+        if not info:
+            await query.answer("That plan is unavailable right now.", show_alert=True)
+            return
+        async with get_user_lock(query.from_user.id):
+            clear_flow_state(context)
+            context.user_data["awaiting_custom_qty"] = {
+                "source": source, "item_id": item_id}
+        stock_line = (f" Available: <b>{int(info['stock_max'])}</b>."
+                      if info.get("stock_max") is not None else "")
+        await asyncio.gather(
+            query.answer(),
+            edit_or_reply(
+                query,
+                f"<b>Custom Quantity — {escape(clip(str(info['name']), 80))}</b>\n"
+                f"Unit price: <b>₹{int(info['price_inr'])}</b> "
+                f"({approx_usdt_text(int(info['price_inr']))} USDT).{stock_line}\n\n"
+                "Reply with the quantity you want (example: <code>10</code>).",
+                InlineKeyboardMarkup([[
+                    make_btn("◀ Back", callback_data=f"buy:{source}:{item_id}",
+                             style="danger")]])))
+        return
+    _, source, item_id, qv = parts[:4]
+    info = await resolve_item(source, item_id)
+    if not info:
+        await query.answer("That plan just went out of stock.", show_alert=True)
+        return
+    if qv == "all":
+        if info.get("stock_max") is None:
+            await query.answer("Stock is not counted for this plan — use Custom Quantity.",
+                               show_alert=True)
+            return
+        quantity = int(info["stock_max"])
+    else:
+        quantity = int(qv)
+        if info.get("stock_max") is not None and quantity > int(info["stock_max"]):
+            await query.answer(f"Only {int(info['stock_max'])} in stock.",
+                               show_alert=True)
+            return
+    text, markup = build_confirm_view(info, quantity, user_id=query.from_user.id)
+    await asyncio.gather(query.answer(), edit_or_reply(query, text, markup))
+
+
 async def initiate_payment(
     bot,
     bot_data: dict,
@@ -8322,10 +8542,15 @@ async def initiate_payment(
     item_id: str,
     src_msg_id: int | None = None,
     use_credit: bool | None = None,
+    quantity: int = 1,
 ) -> tuple[bool, str]:
     method = method.lower()
-    if method not in ("upi", "usdt"):
+    if method == "usdt":
+        method = "binance"
+    if method not in ("upi", "binance", "bep20", "wallet"):
         return False, "Unsupported payment method."
+    if method == "bep20" and not BEP20_USDT_ADDRESS:
+        return False, "BEP20 payments are not set up yet. Use Binance Pay or UPI."
     try:
         info = await resolve_item(source, item_id)
     except Exception:
@@ -8333,7 +8558,13 @@ async def initiate_payment(
     if not info:
         return False, "Sorry, that plan just went out of stock. Tap /shop to see live plans."
 
-    price_inr = int(info["price_inr"])
+    quantity = max(1, int(quantity or 1))
+    if info.get("stock_max") is not None and quantity > int(info["stock_max"]):
+        return False, f"Only {int(info['stock_max'])} in stock. Choose a lower quantity."
+    unit_price_inr = int(info["price_inr"])
+    price_inr = unit_price_inr * quantity
+    method_label = {"upi": "UPI", "binance": "BINANCE",
+                    "bep20": "BEP20", "wallet": "WALLET"}[method]
     async with get_user_lock(user_id):
         old_target = pop_checkout_target_ud(user_data)
         prev_awaiting = dict(user_data.get("awaiting_proof") or {})
@@ -8359,6 +8590,16 @@ async def initiate_payment(
         if use_credit is None:
             use_credit = bool(prev_awaiting.get("credit_inr")) if same_order else False
         available = get_available_credit(user_id, exclude_ref=ref)
+        if method == "wallet":
+            use_credit = True
+            if available < price_inr:
+                return False, (f"Wallet short: balance ₹{available}, "
+                               f"total ₹{price_inr}. Top up or choose another method.")
+        # Amount/method changed on reused order: kill old crypto intents
+        # so an old exact amount can never settle the new total.
+        if existing and (int(existing.get("amount_inr") or 0) != price_inr
+                         or str(existing.get("method") or "") != method_label):
+            await cancel_crypto_intents_for_ref(ref)
         credit_inr = min(available, price_inr) if use_credit else 0
         payable_inr = price_inr - credit_inr
         user_data["current_ref"] = ref
@@ -8370,11 +8611,13 @@ async def initiate_payment(
             "cat": info["cat"],
             "delivery": info["delivery"],
             "total_inr": price_inr,
+            "quantity": quantity,
+            "unit_price_inr": unit_price_inr,
             "credit_inr": credit_inr,
             "payable_inr": payable_inr,
             "usdt": info["usdt"],
             "warranty": info["warranty"],
-            "method": method.upper(),
+            "method": method_label,
             "details_prompt": info["details_prompt"],
             "needs_details": info.get("needs_details") or "none",
             "marked_paid": False,
@@ -8391,8 +8634,10 @@ async def initiate_payment(
             "item_name": info["name"],
             "delivery": info["delivery"],
             "amount_inr": price_inr,
+            "quantity": quantity,
+            "unit_price_inr": unit_price_inr,
             "usdt_price": info["usdt"],
-            "method": method.upper(),
+            "method": method_label,
             "status": "awaiting_payment",
             "proof_note": "",
             "buyer_details": str((existing or {}).get("buyer_details") or ""),
@@ -8427,15 +8672,17 @@ async def initiate_payment(
         credit_line = ("💳 Tirupati Wallet: <b>₹0</b> — top up with crypto "
                        "from the Wallet menu for instant checkout next time.\n")
     credit_rows = []
-    if credit_inr:
+    if method == "wallet":
+        pass
+    elif credit_inr:
         credit_rows.append([make_btn(
             f"Remove Tirupati Wallet (-₹{credit_inr})",
-            callback_data=f"paycredit:off:{method}:{source}:{item_id}",
+            callback_data=f"paycredit:off:{method}:{source}:{item_id}:{quantity}",
         )])
     elif credit_available > 0:
         credit_rows.append([make_btn(
             f"💳 Use Tirupati Wallet ₹{min(credit_available, price_inr)}",
-            callback_data=f"paycredit:on:{method}:{source}:{item_id}",
+            callback_data=f"paycredit:on:{method}:{source}:{item_id}:{quantity}",
             style="primary",
         )])
     full_credit = bool(credit_inr and payable_inr == 0)
@@ -8460,8 +8707,8 @@ async def initiate_payment(
             + [
                 [
                     make_btn(
-                        "Switch to USDT",
-                        callback_data=f"pay:usdt:{source}:{item_id}",
+                        "Switch to Binance Pay",
+                        callback_data=f"pay:binance:{source}:{item_id}:{quantity}",
                         style="primary",
                     ),
                     make_btn("Cancel", callback_data="cancel_order", style="danger"),
@@ -8473,6 +8720,7 @@ async def initiate_payment(
             "<b>UPI Payment</b>\n"
             f"Ref: <code>{ref}</code>\n"
             f"Plan: <b>{safe_name}</b> ({delivery_label(info['delivery'])})\n"
+            f"Quantity: <b>{quantity}</b> × ₹{unit_price_inr}\n"
             f"Amount: <b>₹{price_inr}</b>\n"
             f"{_cb_line}"
             f"{credit_line}\n"
@@ -8527,15 +8775,24 @@ async def initiate_payment(
         crypto_intent = None
         if not full_credit and payable_inr > 0:
             crypto_intent = await create_crypto_intent(
-                "order", user_id, payable_inr, ref=ref)
+                "order", user_id, payable_inr, ref=ref,
+                network=("bep20" if method == "bep20" else "binance"))
         markup = InlineKeyboardMarkup(
             credit_rows
             + ([[make_btn(f"💳 Pay Full ₹{price_inr} with Tirupati Wallet", callback_data=f"creditpay:{ref}", style="success")]] if full_credit else [[make_btn("🔄 Check Payment Now", callback_data=f"cryptock:{ref}", style="success")], [make_btn("I Have Paid (manual check)", callback_data=f"paid:{ref}")]])
             + [
-                [
+                ([[make_btn("🟡 Open Binance", url="https://app.binance.com/",
+                            style="primary", wide=True)]]
+                 if method == "binance" and not full_credit else [])
+                + [
                     make_btn(
                         "Switch to UPI",
-                        callback_data=f"pay:upi:{source}:{item_id}",
+                        callback_data=f"pay:upi:{source}:{item_id}:{quantity}",
+                        style="primary",
+                    ),
+                    make_btn(
+                        "Switch to BEP20" if method == "binance" else "Switch to Binance Pay",
+                        callback_data=f"pay:{'bep20' if method == 'binance' else 'binance'}:{source}:{item_id}:{quantity}",
                         style="primary",
                     ),
                     make_btn("Cancel", callback_data="cancel_order", style="danger"),
@@ -8557,30 +8814,56 @@ async def initiate_payment(
             )
         else:
             amount_line = f"Amount: <b>₹{payable_inr}</b>"
+        _crypto_title = ("USDT Payment (BEP20 · BNB Smart Chain)"
+                         if method == "bep20" else "USDT Payment (Binance Pay)")
         msg = (
-            "<b>USDT Payment (Binance Pay)</b>\n"
+            f"<b>{_crypto_title}</b>\n"
             f"Ref: <code>{ref}</code>\n"
             f"Plan: <b>{safe_name}</b> ({delivery_label(info['delivery'])})\n"
+            f"Quantity: <b>{quantity}</b> × ₹{unit_price_inr}\n"
             f"{amount_line}\n"
             + ("" if credit_inr else credit_line)
             + _cb_line
             + "\n"
-            + ("" if full_credit else f"Binance Pay ID (tap to copy):\n<code>{escape(BINANCE_PAY_ID)}</code>\n\n")
+            + ("" if full_credit else (
+                f"BEP20 USDT address (tap to copy):\n<code>{escape(BEP20_USDT_ADDRESS)}</code>\n"
+                "⚠️ <b>Network: BNB Smart Chain (BEP20) ONLY.</b> "
+                "Wrong network = funds lost.\n\n"
+                if method == "bep20" else
+                f"Binance Pay ID (tap to copy):\n<code>{escape(BINANCE_PAY_ID)}</code>\n\n"))
             + (
                 "Tap <b>Pay with Tirupati Wallet</b> below. No screenshot needed — "
                 "we will approve and deliver right here."
                 if full_credit else
-                "Pay the exact USDT above via Binance Pay (or USDT deposit "
-                "to the same Binance account). Delivery is automatic. "
-                "If it takes over 5 minutes, tap <b>I Have Paid</b> for a manual check."
+                ("Send the exact USDT above on <b>BEP20</b> (scan QR or copy "
+                 "address). Delivery is automatic after confirmations. "
+                 "If it takes over 5 minutes, tap <b>I Have Paid</b> for a manual check."
+                 if method == "bep20" else
+                 "Pay the exact USDT above via Binance Pay (scan QR, tap "
+                 "Open Binance, or copy Pay ID + exact amount). Delivery is "
+                 "automatic. If it takes over 5 minutes, tap <b>I Have Paid</b> "
+                 "for a manual check.")
             )
         )
-        sent = await bot.send_message(
-            chat_id=chat_id,
-            text=msg,
-            parse_mode=ParseMode.HTML,
-            reply_markup=markup,
-        )
+        sent = None
+        if crypto_intent and not full_credit:
+            qr_png = make_qr_png(crypto_qr_payload(crypto_intent))
+            if qr_png:
+                try:
+                    sent = await bot.send_photo(
+                        chat_id=chat_id, photo=io.BytesIO(qr_png),
+                        caption=msg[:1000], parse_mode=ParseMode.HTML,
+                        reply_markup=markup)
+                except Exception as err:
+                    log.warning("Crypto QR send failed: %s", err)
+                    sent = None
+        if sent is None:
+            sent = await bot.send_message(
+                chat_id=chat_id,
+                text=msg,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+            )
 
     async with get_user_lock(user_id):
         if user_data.get("current_ref") == ref:
@@ -8603,7 +8886,9 @@ async def initiate_payment(
 async def handle_pay(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     record_user_from_tg(query.from_user)
-    _, method, source, item_id = query.data.split(":", 3)
+    parts = query.data.split(":")
+    _, method, source, item_id = parts[:4]
+    quantity = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 1
     src_msg_id = query.message.message_id if query.message else None
     chat_id = query.message.chat_id if query.message else query.from_user.id
     ok, err_msg = await initiate_payment(
@@ -8616,6 +8901,7 @@ async def handle_pay(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         source,
         item_id,
         src_msg_id=src_msg_id,
+        quantity=quantity,
     )
     if ok:
         fire_and_forget(query.answer())
@@ -8625,13 +8911,15 @@ async def handle_pay(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def handle_pay_credit_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    _, on_off, method, source, item_id = query.data.split(":", 4)
+    _parts = query.data.split(":")
+    _, on_off, method, source, item_id = _parts[:5]
+    _qty = int(_parts[5]) if len(_parts) > 5 and _parts[5].isdigit() else 1
     src_msg_id = query.message.message_id if query.message else None
     chat_id = query.message.chat_id if query.message else query.from_user.id
     ok, err_msg = await initiate_payment(
         context.bot, context.bot_data, context.user_data,
         query.from_user.id, chat_id, method, source, item_id,
-        src_msg_id=src_msg_id, use_credit=(on_off == "on"),
+        src_msg_id=src_msg_id, use_credit=(on_off == "on"), quantity=_qty,
     )
     if ok:
         fire_and_forget(query.answer())
@@ -8846,6 +9134,8 @@ async def send_order_to_admin(
             "item_name": name,
             "delivery": delivery,
             "amount_inr": order["total_inr"],
+            "quantity": int(order.get("quantity") or 1),
+            "unit_price_inr": int(order.get("unit_price_inr") or 0),
             "usdt_price": order.get("usdt") or "",
             "method": order["method"],
             "status": "submitted",
@@ -8873,7 +9163,7 @@ async def send_order_to_admin(
             f" (credit ₹{int(order['credit_inr'])} reserved, "
             f"to pay ₹{int(order.get('payable_inr') or 0)})"
         )
-    if order["method"] == "USDT" and order.get("usdt"):
+    if order["method"] in ("USDT", "BINANCE", "BEP20") and order.get("usdt"):
         pay_line += f" / {order['usdt']} USDT"
 
     approve_label = (
@@ -8888,6 +9178,7 @@ async def send_order_to_admin(
         f"<b>{tag}New Order Request</b>",
         f"Ref: <code>{escape(ref)}</code>",
         f"Plan: <b>{escape(clip(name, 120))}</b> ({delivery_label(delivery)})",
+        f"Quantity: <b>{int(order.get('quantity') or 1)}</b> × ₹{int(order.get('unit_price_inr') or 0)}",
         f"Payment: {escape(pay_line)}",
         escape(cost_line),
         f"Buyer: {escape(clip(user.first_name or 'Customer', 40))} ({escape(username)})",
@@ -9606,7 +9897,18 @@ async def handle_incoming_message(
 
     uid = update.effective_user.id
     async with get_user_lock(uid):
-        if context.user_data.get("awaiting_search") and msg.text:
+        if context.user_data.get("awaiting_custom_qty") and msg.text:
+            pending_qty = context.user_data.get("awaiting_custom_qty")
+            raw_qty = msg.text.strip()
+            if raw_qty.isdigit() and int(raw_qty) >= 1:
+                context.user_data.pop("awaiting_custom_qty", None)
+                mode = "custom_qty_done"
+                payload = (pending_qty, int(raw_qty))
+            else:
+                mode = "custom_qty_invalid"
+                payload = pending_qty
+            old_target = None
+        elif context.user_data.get("awaiting_search") and msg.text:
             context.user_data.pop("awaiting_search", None)
             mode = "search"
             payload = msg.text.strip()
@@ -9666,6 +9968,27 @@ async def handle_incoming_message(
 
     if old_target:
         fire_and_forget(cleanup_msg(context.bot, old_target[0], old_target[1], False))
+
+    if mode == "custom_qty_invalid":
+        await msg.reply_text(
+            "Please reply with a whole number quantity (example: 10), "
+            "or tap Back on the product screen.")
+        return
+
+    if mode == "custom_qty_done":
+        pending_qty, quantity = payload
+        info = await resolve_item(pending_qty["source"], pending_qty["item_id"])
+        if not info:
+            await msg.reply_text("That plan is unavailable right now. Tap /shop.")
+            return
+        if info.get("stock_max") is not None and quantity > int(info["stock_max"]):
+            await msg.reply_text(
+                f"Only {int(info['stock_max'])} in stock. "
+                "Tap the product again and choose a lower quantity.")
+            return
+        text, markup = build_confirm_view(info, quantity, user_id=uid)
+        await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        return
 
     if mode == "search":
         await run_search_reply(update, payload)
@@ -9835,14 +10158,15 @@ async def handle_incoming_message(
 
 
 # === QAMIFY ORDER CALL & ADMIN ACTIONS ===
-async def call_supplier_api(product_id: int, order_key: str) -> tuple[bool, dict | str]:
+async def call_supplier_api(product_id: int, order_key: str, quantity: int = 1) -> tuple[bool, dict | str]:
     if DEMO_MODE:
         return True, {
             "status": "completed",
             "code": "DEMO",
             "cost": "0.00",
             "balance": "DEMO",
-            "items": [f"DEMO-ORDER-{order_key}-{product_id}"],
+            "items": [f"DEMO-ORDER-{order_key}-{product_id}-{i + 1}"
+                      for i in range(max(1, int(quantity or 1)))],
             "instructions": "",
         }
 
@@ -9850,7 +10174,7 @@ async def call_supplier_api(product_id: int, order_key: str) -> tuple[bool, dict
         "Idempotency-Key": order_key,
         "Content-Type": "application/json",
     }
-    payload = {"product_id": int(product_id), "qty": 1}
+    payload = {"product_id": int(product_id), "qty": max(1, int(quantity or 1))}
 
     try:
         res = await get_http_client().post(
@@ -9926,8 +10250,9 @@ async def run_qamify_fulfillment(
                 parse_mode=ParseMode.HTML,
             )
         )
-        order_key = f"sb-{ref}-{buyer_id}"
-        ok, result = await call_supplier_api(product_id, order_key)
+        order_key = f"tbd-{ref}-{buyer_id}"
+        quantity = order_quantity(_orders_store.get(ref))
+        ok, result = await call_supplier_api(product_id, order_key, quantity=quantity)
 
         if ok and isinstance(result, dict):
             items = result["items"]
@@ -9940,7 +10265,7 @@ async def run_qamify_fulfillment(
             )
             safe_notes = clean_text(raw_notes)
 
-            if status == "completed" and items:
+            if status == "completed" and items and len(items) >= quantity:
                 await db_update_order_status(
                     ref, "delivered", cost_usd=result["cost"], delivered=True
                 )
@@ -9957,7 +10282,9 @@ async def run_qamify_fulfillment(
                             od.get("buyer_name", ""),
                         )
                     )
-                delivered = "\n\n".join(items)[:2500]
+                delivered = "\n\n".join(
+                    f"{i + 1}. {it}" if quantity > 1 else it
+                    for i, it in enumerate(items[:quantity]))[:3500]
                 notes_block = (
                     f"\n\n<b>Instructions:</b>\n<blockquote>{escape(clip(safe_notes, 700))}</blockquote>"
                     if safe_notes
@@ -9966,7 +10293,7 @@ async def run_qamify_fulfillment(
                 buyer_msg = (
                     f"<b>Your Tirupati Bulk Digital order is ready!</b>\n"
                     f"Ref: <code>{escape(ref)}</code>\n"
-                    f"Plan: <b>{escape(name)}</b>\n\n"
+                    f"Plan: <b>{escape(name)}</b> · Qty: <b>{quantity}</b>\n\n"
                     f"<b>Details (tap to copy):</b>\n<pre>{escape(delivered)}</pre>"
                     f"{notes_block}\n\n"
                     "Thanks for ordering with Tirupati Bulk Digital!"
@@ -10217,10 +10544,15 @@ async def handle_admin_action(
         # Check Local Key Stock Vault first for Own Items (atomic 1-key claim + rollback on send fail)
         if source == "m":
             vst_before = get_vault_stats("m", str(item_id))
-            if vst_before["avail"] > 0:
-                claimed = await db_claim_stock_key("m", str(item_id), ref, buyer_id)
-                if claimed is not None:
-                    key_val = str(claimed["secret_value"])
+            quantity = order_quantity(saved_order)
+            if vst_before["avail"] >= quantity and vst_before["total"] > 0:
+                claimed_rows = await db_claim_stock_keys(
+                    "m", str(item_id), ref, buyer_id, quantity)
+                if claimed_rows:
+                    key_val = "\n".join(
+                        f"{i + 1}. {r['secret_value']}" if quantity > 1
+                        else str(r["secret_value"])
+                        for i, r in enumerate(claimed_rows))
                     deliv_instr = str((item_cfg or {}).get("delivery_instructions") or "").strip()
                     instr_block = (
                         f"\n\n<b>Instructions:</b>\n<blockquote>{escape(clip(deliv_instr, 800))}</blockquote>"
@@ -10243,8 +10575,9 @@ async def handle_admin_action(
                             reply_markup=InlineKeyboardMarkup([contact_buttons()]),
                         )
                     except Exception as send_err:
-                        # Roll back key so it is never lost
-                        await db_release_stock_key(int(claimed["id"]))
+                        # Roll back keys so they are never lost
+                        for _r in claimed_rows:
+                            await db_release_stock_key(int(_r["id"]))
                         await db_update_order_status(ref, "approved", chat_active=True, chat_stage="need_contact")
                         await send_order_chat_card(
                             context,
@@ -10277,7 +10610,7 @@ async def handle_admin_action(
                             f"<b>✅ Vault Key Delivered</b> to <code>{buyer_id}</code>\n"
                             f"Ref: <code>{escape(ref)}</code>\n"
                             f"Plan: {escape(name)}\n"
-                            f"Key sent: <code>{escape(key_val)}</code>\n"
+                            f"Keys sent ({quantity}): <code>{escape(clip(key_val, 600))}</code>\n"
                             f"Vault left: <b>{vst_after['avail']}</b>"
                         ),
                         parse_mode=ParseMode.HTML,
@@ -10388,12 +10721,14 @@ async def _save_crypto_intents(intents: list[dict]) -> None:
 
 
 async def create_crypto_intent(kind: str, buyer_id: int, payable_inr: int,
-                               ref: str = "") -> dict:
+                               ref: str = "", network: str = "binance") -> dict:
     async with _crypto_lock:
         intents = _crypto_intents()
         for i in intents:
             if (i.get("state") == "pending" and i.get("kind") == kind
                     and int(i.get("buyer_id") or 0) == int(buyer_id)
+                    and str(i.get("network") or "binance") == network
+                    and int(i.get("payable_inr") or 0) == int(payable_inr)
                     and str(i.get("ref") or "") == ref and ref):
                 return i
         taken = {str(i.get("usdt_amount")) for i in intents
@@ -10408,6 +10743,7 @@ async def create_crypto_intent(kind: str, buyer_id: int, payable_inr: int,
             "rate": str(rate), "created_at": time.time(),
             "expires_at": time.time() + CRYPTO_INTENT_TTL,
             "state": "pending", "tx_id": "", "review_tx": "",
+            "network": network,
         }
         intents.append(intent)
         await _save_crypto_intents(intents)
@@ -10528,23 +10864,30 @@ async def _deliver_paid_order(bot, ref: str) -> None:
         await db_update_order_status(ref, "approved")
         fire_and_forget(run_qamify_fulfillment(ctx, buyer_id, int(item_id), ref))
         return
-    if source == "m" and get_vault_stats("m", item_id)["avail"] > 0:
-        claimed = await db_claim_stock_key("m", item_id, ref, buyer_id)
-        if claimed is not None:
-            key_val = str(claimed["secret_value"])
+    quantity = order_quantity(od)
+    if source == "m" and get_vault_stats("m", item_id)["avail"] >= quantity \
+            and get_vault_stats("m", item_id)["total"] > 0:
+        claimed_rows = await db_claim_stock_keys(
+            "m", item_id, ref, buyer_id, quantity)
+        if claimed_rows:
+            key_val = "\n".join(
+                f"{i + 1}. {r['secret_value']}" if quantity > 1
+                else str(r["secret_value"])
+                for i, r in enumerate(claimed_rows))
             try:
                 await bot.send_message(
                     chat_id=buyer_id,
                     text=(f"<b>✅ Crypto payment verified — order ready!</b>\n"
                           f"Ref: <code>{escape(ref)}</code>\n"
-                          f"Plan: <b>{escape(name)}</b>\n\n"
+                          f"Plan: <b>{escape(name)}</b> · Qty: <b>{quantity}</b>\n\n"
                           f"<b>Your Key / Code (tap to copy):</b>\n"
                           f"<pre>{escape(key_val)}</pre>\n\n"
                           "Thanks for ordering with Tirupati Bulk Digital!"),
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup([contact_buttons()]))
             except Exception:
-                await db_release_stock_key(int(claimed["id"]))
+                for _r in claimed_rows:
+                    await db_release_stock_key(int(_r["id"]))
                 await db_update_order_status(ref, "approved", chat_active=True,
                                              chat_stage="need_contact")
                 await send_order_chat_card(ctx, buyer_id, ref, name,
@@ -10552,9 +10895,13 @@ async def _deliver_paid_order(bot, ref: str) -> None:
                                            heading="Manual check needed")
                 return
             await db_update_order_status(ref, "delivered", delivered=True)
+            fire_and_forget(post_order_to_channel(
+                bot, source, item_id, name,
+                int(od.get("amount_inr") or 0), "auto",
+                str(od.get("buyer_name") or "")))
             await bot.send_message(
                 chat_id=ADMIN_ID,
-                text=(f"<b>✅ Binance auto-delivered</b> Ref <code>{escape(ref)}</code>\n"
+                text=(f"<b>✅ Crypto auto-delivered</b> Ref <code>{escape(ref)}</code>\n"
                       f"Plan: {escape(name)} · Buyer <code>{buyer_id}</code>"),
                 parse_mode=ParseMode.HTML)
             return
@@ -10569,7 +10916,7 @@ async def _deliver_paid_order(bot, ref: str) -> None:
         reply_markup=InlineKeyboardMarkup([contact_buttons()]))
     await send_order_chat_card(ctx, buyer_id, ref, name,
                                str(od.get("buyer_details") or "Not provided"),
-                               heading="Binance Paid — Deliver Now")
+                               heading="Crypto Paid — Deliver Now")
 
 
 async def check_binance_payments(bot=None, txs: list[dict] | None = None) -> int:
@@ -10580,6 +10927,7 @@ async def check_binance_payments(bot=None, txs: list[dict] | None = None) -> int
     async with _crypto_lock:
         intents = _crypto_intents()
         pending = [i for i in intents if i.get("state") == "pending"
+                   and str(i.get("network") or "binance") != "bep20"
                    and float(i.get("expires_at") or 0) > time.time()]
         if not pending:
             return 0
@@ -10605,7 +10953,7 @@ async def check_binance_payments(bot=None, txs: list[dict] | None = None) -> int
                     new_bal = await db_adjust_credit(
                         buyer_id, int(intent["payable_inr"]),
                         entry_type="crypto_topup",
-                        note=f"Binance top-up {intent['usdt_amount']} USDT",
+                        note=f"Crypto top-up {intent['usdt_amount']} USDT ({intent.get('network', 'binance')})",
                         idempotency_key=f"topup:{tx['tx_id']}")
                     try:
                         await notify_bot.send_message(
@@ -10618,7 +10966,7 @@ async def check_binance_payments(bot=None, txs: list[dict] | None = None) -> int
                         pass
                 else:
                     ref = str(intent.get("ref") or "")
-                    if await confirm_payment(ref, via="binance_auto"):
+                    if await confirm_payment(ref, via=f"{intent.get('network', 'binance')}_auto"):
                         await _deliver_paid_order(notify_bot, ref)
             elif verdict == "review" and tx and intent.get("review_tx") != tx["tx_id"]:
                 intent["review_tx"] = tx["tx_id"]
@@ -10626,14 +10974,198 @@ async def check_binance_payments(bot=None, txs: list[dict] | None = None) -> int
                 try:
                     await notify_bot.send_message(
                         chat_id=ADMIN_ID,
-                        text=("<b>⚠️ Binance amount mismatch — review needed</b>\n"
+                        text=("<b>⚠️ Crypto amount mismatch — review needed</b>\n"
                               f"Kind: {escape(str(intent.get('kind')))} · "
                               f"Ref: <code>{escape(str(intent.get('ref') or '-'))}</code>\n"
                               f"Buyer: <code>{int(intent['buyer_id'])}</code>\n"
                               f"Expected exact: <b>{escape(str(intent['usdt_amount']))} USDT</b>\n"
                               f"Received: <b>{tx['amount']} USDT</b>\n"
-                              "Nothing auto-delivered. Check Binance, then approve "
+                              "Nothing auto-delivered. Check the payment, then approve "
                               "manually or ask buyer to pay the difference."),
+                        parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+        if changed:
+            await _save_crypto_intents(intents)
+        return settled
+
+
+
+async def cancel_crypto_intents_for_ref(ref: str) -> int:
+    """Cancel pending intents for an order (amount/method changed)."""
+    if not ref:
+        return 0
+    async with _crypto_lock:
+        intents = _crypto_intents()
+        n = 0
+        for i in intents:
+            if i.get("state") == "pending" and str(i.get("ref") or "") == ref:
+                i["state"] = "cancelled"
+                n += 1
+        if n:
+            await _save_crypto_intents(intents)
+        return n
+
+
+def crypto_qr_payload(intent: dict) -> str:
+    amt = str(intent.get("usdt_amount") or "0")
+    if str(intent.get("network") or "binance") == "bep20":
+        wei = int(Decimal(amt) * (Decimal(10) ** 18))
+        return (f"ethereum:{BEP20_USDT_CONTRACT}@56/transfer"
+                f"?address={BEP20_USDT_ADDRESS}&uint256={wei}")
+    # Personal Binance Pay has no public amount-prefill QR format;
+    # encode Pay ID + exact amount as readable text, copy fallback in caption.
+    return f"Binance Pay ID: {BINANCE_PAY_ID}\nAmount: {amt} USDT"
+
+
+def make_qr_png(payload: str) -> bytes | None:
+    try:
+        import segno
+    except ImportError:
+        log.warning("segno not installed — crypto QR skipped (add to requirements)")
+        return None
+    try:
+        buf = io.BytesIO()
+        segno.make(payload, error="m").save(buf, kind="png", scale=8, border=2)
+        return buf.getvalue()
+    except Exception as err:
+        log.warning("QR generation failed: %s", err)
+        return None
+
+
+_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
+
+def _addr_topic(address: str) -> str:
+    return "0x" + "0" * 24 + address.lower().replace("0x", "")
+
+
+def normalize_bep20_logs(logs: list[dict], block_times: dict | None = None) -> list[dict]:
+    txs = []
+    for lg in logs or []:
+        try:
+            topics = lg.get("topics") or []
+            if len(topics) < 3 or str(topics[0]).lower() != _TRANSFER_TOPIC:
+                continue
+            if str(topics[2]).lower() != _addr_topic(BEP20_USDT_ADDRESS):
+                continue
+            amt = Decimal(int(str(lg.get("data") or "0x0"), 16)) / (Decimal(10) ** 18)
+            block_no = int(str(lg.get("blockNumber") or "0x0"), 16)
+            ts = int((block_times or {}).get(block_no) or 0)
+            txs.append({
+                "tx_id": str(lg.get("transactionHash") or ""),
+                "amount": amt,
+                "time_ms": ts * 1000,
+                "block": block_no,
+                "source": "bep20",
+            })
+        except Exception:
+            continue
+    return [t for t in txs if t["tx_id"]]
+
+
+async def _bsc_rpc(method: str, params: list):
+    async with httpx.AsyncClient(timeout=20) as client:
+        resp = await client.post(BSC_RPC_URL, json={
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(str(data["error"])[:200])
+        return data.get("result") if isinstance(data, dict) else None
+
+
+async def fetch_bep20_txs() -> list[dict]:
+    if not BEP20_USDT_ADDRESS:
+        return []
+    latest = int(await _bsc_rpc("eth_blockNumber", []), 16)
+    # Require ~3 confirmations; scan last ~6000 blocks (~5h at 3s/block).
+    to_block = max(0, latest - 3)
+    from_block = max(0, to_block - 6000)
+    logs = await _bsc_rpc("eth_getLogs", [{
+        "fromBlock": hex(from_block), "toBlock": hex(to_block),
+        "address": BEP20_USDT_CONTRACT,
+        "topics": [_TRANSFER_TOPIC, None, _addr_topic(BEP20_USDT_ADDRESS)],
+    }]) or []
+    block_times: dict[int, int] = {}
+    for lg in logs:
+        try:
+            bn = int(str(lg.get("blockNumber") or "0x0"), 16)
+        except Exception:
+            continue
+        if bn and bn not in block_times:
+            try:
+                blk = await _bsc_rpc("eth_getBlockByNumber", [hex(bn), False])
+                block_times[bn] = int(str((blk or {}).get("timestamp") or "0x0"), 16)
+            except Exception:
+                block_times[bn] = 0
+    return normalize_bep20_logs(logs, block_times)
+
+
+async def check_bep20_payments(bot=None, txs: list[dict] | None = None) -> int:
+    """Watch BEP20 USDT transfers; exact unique amount auto-delivers."""
+    if not BEP20_USDT_ADDRESS:
+        return 0
+    notify_bot = bot or (_bot_app_ref.bot if _bot_app_ref is not None else None)
+    if notify_bot is None:
+        return 0
+    async with _crypto_lock:
+        intents = _crypto_intents()
+        pending = [i for i in intents if i.get("state") == "pending"
+                   and str(i.get("network") or "") == "bep20"
+                   and float(i.get("expires_at") or 0) > time.time()]
+        if not pending:
+            return 0
+        if txs is None:
+            try:
+                txs = await fetch_bep20_txs()
+            except Exception as err:
+                log.warning("BEP20 fetch failed: %s", err)
+                return 0
+        used = {str(i.get("tx_id")) for i in intents if i.get("tx_id")}
+        settled = 0
+        changed = False
+        for intent in pending:
+            verdict, tx = match_binance_tx(intent, txs, used)
+            if verdict == "exact" and tx:
+                intent["state"] = "matched"
+                intent["tx_id"] = tx["tx_id"]
+                used.add(tx["tx_id"])
+                changed = True
+                settled += 1
+                await _save_crypto_intents(intents)
+                buyer_id = int(intent["buyer_id"])
+                if intent.get("kind") == "topup":
+                    new_bal = await db_adjust_credit(
+                        buyer_id, int(intent["payable_inr"]),
+                        entry_type="crypto_topup",
+                        note=f"BEP20 top-up {intent['usdt_amount']} USDT",
+                        idempotency_key=f"topup:{tx['tx_id']}")
+                    try:
+                        await notify_bot.send_message(
+                            chat_id=buyer_id,
+                            text=(f"<b>✅ Wallet topped up!</b>\n"
+                                  f"Added: <b>₹{int(intent['payable_inr'])}</b>\n"
+                                  f"Tirupati Wallet balance: <b>₹{new_bal}</b>"),
+                            parse_mode=ParseMode.HTML)
+                    except Exception:
+                        pass
+                else:
+                    ref = str(intent.get("ref") or "")
+                    if await confirm_payment(ref, via="bep20_auto"):
+                        await _deliver_paid_order(notify_bot, ref)
+            elif verdict == "review" and tx and intent.get("review_tx") != tx["tx_id"]:
+                intent["review_tx"] = tx["tx_id"]
+                changed = True
+                try:
+                    await notify_bot.send_message(
+                        chat_id=ADMIN_ID,
+                        text=("<b>⚠️ BEP20 amount mismatch — review needed</b>\n"
+                              f"Ref: <code>{escape(str(intent.get('ref') or '-'))}</code>\n"
+                              f"Buyer: <code>{int(intent['buyer_id'])}</code>\n"
+                              f"Expected exact: <b>{escape(str(intent['usdt_amount']))} USDT</b>\n"
+                              f"Received: <b>{tx['amount']} USDT</b>\n"
+                              "Nothing auto-delivered."),
                         parse_mode=ParseMode.HTML)
                 except Exception:
                     pass
@@ -10656,39 +11188,81 @@ def wallet_topup_markup() -> InlineKeyboardMarkup:
 async def handle_topup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     record_user_from_tg(query.from_user)
-    amount = int(query.data.split(":", 1)[1])
-    intent = await create_crypto_intent("topup", query.from_user.id, amount)
+    parts = (query.data or "").split(":")
+    if len(parts) == 2:
+        amount = int(parts[1])
+        rows = [[make_btn("🟡 Binance Pay", callback_data=f"topup:binance:{amount}",
+                          style="primary", wide=True)]]
+        if BEP20_USDT_ADDRESS:
+            rows.append([make_btn("🔶 USDT · BEP20",
+                                  callback_data=f"topup:bep20:{amount}",
+                                  style="primary", wide=True)])
+        rows.append([make_btn("💳 Wallet", callback_data="wallet")])
+        await asyncio.gather(
+            query.answer(),
+            edit_or_reply(
+                query,
+                f"<b>💳 Wallet Top-up ₹{amount}</b>\n\nChoose payment network:",
+                InlineKeyboardMarkup(rows)))
+        return
+    network = parts[1] if parts[1] in ("binance", "bep20") else "binance"
+    amount = int(parts[2])
+    if network == "bep20" and not BEP20_USDT_ADDRESS:
+        await query.answer("BEP20 is not set up yet.", show_alert=True)
+        return
+    intent = await create_crypto_intent(
+        "topup", query.from_user.id, amount, network=network)
     rate = intent["rate"]
     now_ist = datetime.now(IST).strftime("%d %b %I:%M %p")
+    title = "BEP20 · BNB Smart Chain" if network == "bep20" else "Binance Pay"
+    dest = (
+        f"BEP20 USDT address (tap to copy):\n<code>{escape(BEP20_USDT_ADDRESS)}</code>\n"
+        "⚠️ <b>Network: BNB Smart Chain (BEP20) ONLY.</b> Wrong network = funds lost.\n\n"
+        if network == "bep20" else
+        (f"Binance Pay ID (tap to copy):\n<code>{escape(BINANCE_PAY_ID)}</code>\n\n"
+         if BINANCE_PAY_ID else ""))
     text = (
-        "<b>💳 Wallet Top-up (Binance)</b>\n\n"
+        f"<b>💳 Wallet Top-up ({title})</b>\n\n"
         f"Wallet credit: <b>₹{amount}</b>\n"
         f"Pay exactly: <code>{intent['usdt_amount']}</code> <b>USDT</b>\n"
         f"<i>Rate ₹{rate}/USDT · {now_ist} IST · exact amount identifies "
         "your payment, do not round it.</i>\n\n"
-        + (f"Binance Pay ID (tap to copy):\n<code>{escape(BINANCE_PAY_ID)}</code>\n\n"
-           if BINANCE_PAY_ID else "")
-        + "Send the exact USDT via Binance Pay (or USDT deposit to the "
-          "same Binance account). Your wallet is credited automatically "
-          "within about a minute. Valid 24 hours."
+        + dest
+        + "Scan QR or copy details above. Wallet is credited automatically "
+          "within about a minute after confirmation. Valid 24 hours."
     )
-    markup = InlineKeyboardMarkup([
-        [make_btn("🔄 Check Payment Now", callback_data="cryptock:topup",
-                  style="primary")],
-        [make_btn("💳 Wallet", callback_data="wallet")],
-    ])
-    await asyncio.gather(query.answer(), edit_or_reply(query, text, markup))
+    rows = []
+    if network == "binance":
+        rows.append([make_btn("🟡 Open Binance", url="https://app.binance.com/",
+                              style="primary", wide=True)])
+    rows.append([make_btn("🔄 Check Payment Now", callback_data="cryptock:topup",
+                          style="primary")])
+    rows.append([make_btn("💳 Wallet", callback_data="wallet")])
+    markup = InlineKeyboardMarkup(rows)
+    qr_png = make_qr_png(crypto_qr_payload(intent))
+    await query.answer()
+    if qr_png and query.message:
+        try:
+            await context.bot.send_photo(
+                chat_id=query.message.chat_id, photo=io.BytesIO(qr_png),
+                caption=text[:1000], parse_mode=ParseMode.HTML,
+                reply_markup=markup)
+            return
+        except Exception as err:
+            log.warning("Topup QR send failed: %s", err)
+    await edit_or_reply(query, text, markup)
 
 
 async def handle_cryptock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer("Checking Binance…")
+    await query.answer("Checking payment…")
     settled = await check_binance_payments(context.bot)
+    settled += await check_bep20_payments(context.bot)
     if settled:
         await query.answer("Payment found and settled ✅", show_alert=True)
     else:
         await query.answer(
-            "Not seen yet. Binance can take a minute — the bot keeps "
+            "Not seen yet. Confirmation can take a minute — the bot keeps "
             "checking automatically.", show_alert=True)
 
 
@@ -12622,7 +13196,7 @@ class AdminOrdersCsvHandler(AdminBaseApiHandler):
         writer = csv.writer(buf)
         writer.writerow([
             "Ref", "Date_IST", "Status", "Item", "Source", "Delivery",
-            "Method", "Amount_INR", "Credit_Reserved_INR", "Credit_State",
+            "Method", "Quantity", "Unit_Price_INR", "Amount_INR", "Credit_Reserved_INR", "Credit_State",
             "Credit_Issued_INR", "Cancel_Reason", "Cost_USD", "Own_Cost_INR",
             "Buyer_Name", "Buyer_Username", "Buyer_ID", "Demo",
         ])
@@ -12638,14 +13212,14 @@ class AdminOrdersCsvHandler(AdminBaseApiHandler):
             writer.writerow([
                 o.get("ref", ""), dt_s, o.get("status", ""), o.get("item_name", ""),
                 o.get("source", ""), o.get("delivery", ""), o.get("method", ""),
-                o.get("amount_inr", 0), o.get("credit_reserved_inr", 0),
+                order_quantity(o), o.get("unit_price_inr", 0), o.get("amount_inr", 0), o.get("credit_reserved_inr", 0),
                 o.get("credit_state", ""), o.get("credit_issued_inr", 0),
                 o.get("cancel_reason", ""), o.get("cost_usd", ""), own_cost,
                 o.get("buyer_name", ""), o.get("buyer_username", ""), o.get("buyer_id", ""),
                 "YES" if o.get("demo_mode") else "NO",
             ])
         self.set_header("Content-Type", "text/csv; charset=utf-8")
-        self.set_header("Content-Disposition", 'attachment; filename="shreebalaji_orders.csv"')
+        self.set_header("Content-Disposition", 'attachment; filename="tirupati_orders.csv"')
         self.write(buf.getvalue())
 
 
@@ -13144,16 +13718,21 @@ function render() {
   rows.push(['Delivery', delivText, delivCls]);
   if (ITEM.warranty) rows.push(['Warranty', ITEM.warranty, 'v']);
   rows.push(['Status', stockTxt, ITEM.in_stock ? 'v val-in' : 'v val-out']);
+  rows.push(['Sold', String(ITEM.sold_count || 0), 'v']);
 
   const tableHtml = rows.map(function(r) {
     return '<tr><td class="k">' + esc(r[0]) + '</td><td class="' + r[2] + '">' + esc(r[1]) + '</td></tr>';
   }).join('');
 
   const descText = (ITEM.desc || '').trim() || 'Delivered directly in this Telegram chat after payment verification.';
+  const maxAttr = ITEM.stock_max ? ' max="' + esc(ITEM.stock_max) + '"' : '';
   const barHtml = ITEM.in_stock
     ? '<div class="buy-inner">' +
-        '<button id="btnUsdt" class="btn-pay btn-usdt" type="button">Pay ' + esc(ITEM.usdt) + ' USDT</button>' +
-        '<button id="btnUpi" class="btn-pay btn-upi" type="button">Pay ₹' + esc(ITEM.price_inr) + ' UPI</button>' +
+        '<label style="color:#fff;font-size:13px">Qty <input id="qtyInput" type="number" min="1" value="1"' + maxAttr + ' style="width:64px;padding:8px;border-radius:8px;border:0"></label>' +
+        '<button id="btnUsdt" class="btn-pay btn-usdt" type="button">Binance Pay USDT</button>' +
+        '<button id="btnBep20" class="btn-pay btn-usdt" type="button">USDT BEP20</button>' +
+        '<button id="btnUpi" class="btn-pay btn-upi" type="button">Pay UPI</button>' +
+        '<button id="btnWallet" class="btn-pay btn-upi" type="button">Pay Wallet</button>' +
       '</div>'
     : '<div class="buy-inner">' +
         '<button class="btn-pay btn-oos" type="button" disabled>Currently Sold Out</button>' +
@@ -13199,8 +13778,12 @@ function render() {
 
   const upiBtn = document.getElementById('btnUpi');
   const usdtBtn = document.getElementById('btnUsdt');
+  const bepBtn = document.getElementById('btnBep20');
+  const walBtn = document.getElementById('btnWallet');
   if (upiBtn) upiBtn.addEventListener('click', function() { doAction('pay_upi', upiBtn); });
-  if (usdtBtn) usdtBtn.addEventListener('click', function() { doAction('pay_usdt', usdtBtn); });
+  if (usdtBtn) usdtBtn.addEventListener('click', function() { doAction('pay_binance', usdtBtn); });
+  if (bepBtn) bepBtn.addEventListener('click', function() { doAction('pay_bep20', bepBtn); });
+  if (walBtn) walBtn.addEventListener('click', function() { doAction('pay_wallet', walBtn); });
 
   const shBtn = document.getElementById('btnShare');
   const pchBtn = document.getElementById('btnPostCh');
@@ -13229,7 +13812,7 @@ function render() {
 
 async function doAction(action, btn) {
   if (!tg || !tg.initData) {
-    showMsg('err', 'Please open this product from inside @Tirupati Bulk DigitalShopbot in Telegram.');
+    showMsg('err', 'Please open this product from inside @TirupatiBulkBot in Telegram.');
     return;
   }
   const orig = btn.textContent;
@@ -13247,6 +13830,7 @@ async function doAction(action, btn) {
         action: action,
         source: ITEM.source,
         item_id: ITEM.id,
+        quantity: Math.max(1, parseInt((document.getElementById('qtyInput') || {}).value || '1', 10) || 1),
       }),
     });
     let data = {};
@@ -13338,6 +13922,10 @@ def _build_webapp_item_payload(source: str, item_id: str) -> dict:
         "warranty": warranty,
         "in_stock": available,
         "stock_text": stock_txt,
+        "sold_count": _item_sold_count(source, str(item_id)),
+        "stock_max": (vst["avail"] if source == "m" and vst["total"] > 0
+                      else (None if source == "m" or not prod or prod.get("stock_unlimited")
+                            else int(prod.get("stock") or 0))),
         "desc": desc,
         "has_image": has_img,
         "image_endpoint": f"/webapp/img/{source}/{item_id}?v={ver}" if has_img else "",
@@ -13481,8 +14069,10 @@ class WebAppActionHandler(tornado.web.RequestHandler):
             _json_resp(self, 400, {"ok": False, "error": "Invalid product."})
             return
 
-        if action in ("pay_upi", "pay_usdt"):
-            method = "upi" if action == "pay_upi" else "usdt"
+        if action in ("pay_upi", "pay_usdt", "pay_binance", "pay_bep20", "pay_wallet"):
+            method = {"pay_upi": "upi", "pay_usdt": "binance",
+                      "pay_binance": "binance", "pay_bep20": "bep20",
+                      "pay_wallet": "wallet"}[action]
             ud = _bot_app_ref.user_data[uid]
             ok, msg = await initiate_payment(
                 _bot_app_ref.bot,
@@ -13493,6 +14083,7 @@ class WebAppActionHandler(tornado.web.RequestHandler):
                 method,
                 source,
                 item_id,
+                quantity=max(1, int(body.get("quantity") or 1)),
             )
             if not ok:
                 _json_resp(self, 400, {"ok": False, "error": msg})
@@ -13676,7 +14267,7 @@ async def run_server() -> None:
     bot_app.add_handler(CommandHandler("user", cmd_user))
     bot_app.add_handler(CommandHandler("costcheck", cmd_costcheck))
     bot_app.add_handler(CommandHandler("setrate", cmd_setrate))
-    bot_app.add_handler(CallbackQueryHandler(handle_topup, pattern=r"^topup:\d+$"))
+    bot_app.add_handler(CallbackQueryHandler(handle_topup, pattern=r"^topup:(\d+|(binance|bep20):\d+)$"))
     bot_app.add_handler(CallbackQueryHandler(handle_cryptock, pattern=r"^cryptock:(topup|TBD-\d{8}-\d+)$"))
 
     bot_app.add_handler(
@@ -13712,7 +14303,7 @@ async def run_server() -> None:
     bot_app.add_handler(
         CallbackQueryHandler(
             handle_channel_tog_cb,
-            pattern=r"^ch_tog:(ch_auto_btn|ch_auto_orders|ch_auto_restock|ch_auto_new_items|ch_review_posts|ch_price_posts)$",
+            pattern=r"^ch_tog:(ch_auto_btn|ch_auto_orders|ch_auto_restock|ch_auto_new_items|ch_review_posts|ch_price_posts|ch_daily_price_list)$",
         )
     )
     bot_app.add_handler(
@@ -13743,26 +14334,33 @@ async def run_server() -> None:
     )
     bot_app.add_handler(
         CallbackQueryHandler(
-            handle_pay, pattern=r"^pay:(upi|usdt):(q:\d+|m:[A-Za-z0-9_-]{1,20})$"
+            handle_quantity_cb,
+            pattern=r"^(qty:(q:\d+|m:[A-Za-z0-9_-]{1,20}):(1|2|5|all)|qtycust:(q:\d+|m:[A-Za-z0-9_-]{1,20}))$",
         )
     )
     bot_app.add_handler(
-        CallbackQueryHandler(handle_i_have_paid, pattern=r"^paid:SB-[A-Z0-9-]{4,20}$")
+        CallbackQueryHandler(
+            handle_pay,
+            pattern=r"^pay:(upi|usdt|binance|bep20|wallet):(q:\d+|m:[A-Za-z0-9_-]{1,20})(:\d+)?$",
+        )
+    )
+    bot_app.add_handler(
+        CallbackQueryHandler(handle_i_have_paid, pattern=r"^paid:(?:TBD|SB)-[A-Z0-9-]{4,20}$")
     )
     bot_app.add_handler(
         CallbackQueryHandler(
             handle_pay_credit_toggle,
-            pattern=r"^paycredit:(on|off):(upi|usdt):(q:\d+|m:[A-Za-z0-9_-]{1,20})$",
+            pattern=r"^paycredit:(on|off):(upi|usdt|binance|bep20|wallet):(q:\d+|m:[A-Za-z0-9_-]{1,20})(:\d+)?$",
         )
     )
     bot_app.add_handler(
-        CallbackQueryHandler(handle_credit_pay, pattern=r"^creditpay:SB-[A-Z0-9-]{4,20}$")
+        CallbackQueryHandler(handle_credit_pay, pattern=r"^creditpay:(?:TBD|SB)-[A-Z0-9-]{4,20}$")
     )
     bot_app.add_handler(
-        CallbackQueryHandler(handle_no_proof, pattern=r"^noproof:SB-[A-Z0-9-]{4,20}$")
+        CallbackQueryHandler(handle_no_proof, pattern=r"^noproof:(?:TBD|SB)-[A-Z0-9-]{4,20}$")
     )
     bot_app.add_handler(
-        CallbackQueryHandler(handle_skip_details, pattern=r"^skip_det:SB-[A-Z0-9-]{4,20}$")
+        CallbackQueryHandler(handle_skip_details, pattern=r"^skip_det:(?:TBD|SB)-[A-Z0-9-]{4,20}$")
     )
     bot_app.add_handler(
         CallbackQueryHandler(handle_cancel_order, pattern=r"^cancel_order$")
@@ -13770,10 +14368,10 @@ async def run_server() -> None:
     bot_app.add_handler(
         CallbackQueryHandler(
             handle_update3_cb,
-            pattern=r"^(remind_off|remind_on|resume_pay:SB-[A-Z0-9-]{4,20}|"
+            pattern=r"^(remind_off|remind_on|resume_pay:(?:TBD|SB)-[A-Z0-9-]{4,20}|"
                     r"vdesc:(q:\d+|m:[A-Za-z0-9_-]{1,20})|"
-                    r"(bdet_skip|bdet_fix|review_skip|review_text_skip):SB-[A-Z0-9-]{4,20}|"
-                    r"review:SB-[A-Z0-9-]{4,20}:[1-5])$",
+                    r"(bdet_skip|bdet_fix|review_skip|review_text_skip):(?:TBD|SB)-[A-Z0-9-]{4,20}|"
+                    r"review:(?:TBD|SB)-[A-Z0-9-]{4,20}:[1-5])$",
         )
     )
     bot_app.add_handler(
@@ -13784,19 +14382,19 @@ async def run_server() -> None:
     bot_app.add_handler(
         CallbackQueryHandler(
             handle_order_admin_cb,
-            pattern=r"^(ordv|ordcx):SB-[A-Z0-9-]{4,20}$|^(ordcr|ordok):SB-[A-Z0-9-]{4,20}:[a-z_]+$",
+            pattern=r"^(ordv|ordcx):(?:TBD|SB)-[A-Z0-9-]{4,20}$|^(ordcr|ordok):(?:TBD|SB)-[A-Z0-9-]{4,20}:[a-z_]+$",
         )
     )
     bot_app.add_handler(
         CallbackQueryHandler(
             handle_admin_action,
-            pattern=r"^(ok|no|re|man_fb):(q|m):\d+:[A-Za-z0-9_-]{1,20}:SB-[A-Z0-9-]{4,20}$",
+            pattern=r"^(ok|no|re|man_fb):(q|m):\d+:[A-Za-z0-9_-]{1,20}:(?:TBD|SB)-[A-Z0-9-]{4,20}$",
         )
     )
     bot_app.add_handler(
         CallbackQueryHandler(
             handle_chat_cb,
-            pattern=r"^(chat_list|(chat_view|chat_send_login|chat_send_otp|chat_send_idpass|chat_custom_msg|chat_cancel_out|chat_ask_contact|chat_ask_email|chat_ask_phone|chat_ask_otp|chat_ask_pass|chat_cancel_ord_ask|chat_cancel_ord_ok|chat_complete|chat_cancel_complete|chat_done_now|chat_final|chat_cancel_final|chat_done_ask|chat_done_ok|chat_keep|bc_pick):SB-[A-Z0-9-]{4,20})$",
+            pattern=r"^(chat_list|(chat_view|chat_send_login|chat_send_otp|chat_send_idpass|chat_custom_msg|chat_cancel_out|chat_ask_contact|chat_ask_email|chat_ask_phone|chat_ask_otp|chat_ask_pass|chat_cancel_ord_ask|chat_cancel_ord_ok|chat_complete|chat_cancel_complete|chat_done_now|chat_final|chat_cancel_final|chat_done_ask|chat_done_ok|chat_keep|bc_pick):(?:TBD|SB)-[A-Z0-9-]{4,20})$",
         )
     )
     bot_app.add_handler(
