@@ -8531,6 +8531,64 @@ async def handle_quantity_cb(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await asyncio.gather(query.answer(), edit_or_reply(query, text, markup))
 
 
+def upi_qr_payload(payable_inr: int, ref: str) -> str:
+    """Dynamic UPI QR payload: exact payable amount + order ref as note."""
+    params = urllib.parse.urlencode({
+        "pa": UPI_ID,
+        "pn": "Tirupati Bulk Digital",
+        "am": f"{int(payable_inr):.2f}",
+        "cu": "INR",
+        "tn": str(ref),
+    })
+    return f"upi://pay?{params}"
+
+
+def build_payment_markup(method: str, ref: str, source: str, item_id: str,
+                         quantity: int, price_inr: int, full_credit: bool,
+                         credit_rows: list, back_label: str,
+                         back_cb: str) -> InlineKeyboardMarkup:
+    """Payment-screen keyboard. Every element of `rows` is one button row
+    (a list of buttons) — conditional rows are appended, never spliced
+    inside another row (that nesting crashed Binance Pay in v4)."""
+    rows: list[list[InlineKeyboardButton]] = list(credit_rows)
+    if full_credit:
+        rows.append([make_btn(
+            f"💳 Pay Full ₹{price_inr} with Tirupati Wallet",
+            callback_data=f"creditpay:{ref}", style="success")])
+    elif method == "upi":
+        rows.append([make_btn("I Have Paid", callback_data=f"paid:{ref}",
+                              style="success")])
+    else:
+        rows.append([make_btn("🔄 Check Payment Now",
+                              callback_data=f"cryptock:{ref}", style="success")])
+        rows.append([make_btn("I Have Paid (manual check)",
+                              callback_data=f"paid:{ref}")])
+    if method == "binance" and not full_credit:
+        rows.append([make_btn("🟡 Open Binance",
+                              url="https://app.binance.com/",
+                              style="primary", wide=True)])
+    if method == "upi":
+        rows.append([
+            make_btn("Switch to Binance Pay",
+                     callback_data=f"pay:binance:{source}:{item_id}:{quantity}",
+                     style="primary"),
+            make_btn("Cancel", callback_data="cancel_order", style="danger"),
+        ])
+    else:
+        rows.append([
+            make_btn("Switch to UPI",
+                     callback_data=f"pay:upi:{source}:{item_id}:{quantity}",
+                     style="primary"),
+            make_btn(
+                "Switch to BEP20" if method == "binance" else "Switch to Binance Pay",
+                callback_data=f"pay:{'bep20' if method == 'binance' else 'binance'}:{source}:{item_id}:{quantity}",
+                style="primary"),
+            make_btn("Cancel", callback_data="cancel_order", style="danger"),
+        ])
+    rows.append([make_btn(back_label, callback_data=back_cb)])
+    return InlineKeyboardMarkup(rows)
+
+
 async def initiate_payment(
     bot,
     bot_data: dict,
@@ -8701,21 +8759,9 @@ async def initiate_payment(
     )
 
     if method == "upi":
-        markup = InlineKeyboardMarkup(
-            credit_rows
-            + ([[make_btn(f"💳 Pay Full ₹{price_inr} with Tirupati Wallet", callback_data=f"creditpay:{ref}", style="success")]] if full_credit else [[make_btn("I Have Paid", callback_data=f"paid:{ref}", style="success")]])
-            + [
-                [
-                    make_btn(
-                        "Switch to Binance Pay",
-                        callback_data=f"pay:binance:{source}:{item_id}:{quantity}",
-                        style="primary",
-                    ),
-                    make_btn("Cancel", callback_data="cancel_order", style="danger"),
-                ],
-                [make_btn(back_label, callback_data=back_cb)],
-            ]
-        )
+        markup = build_payment_markup(
+            method, ref, source, item_id, quantity, price_inr, full_credit,
+            credit_rows, back_label, back_cb)
         caption = (
             "<b>UPI Payment</b>\n"
             f"Ref: <code>{ref}</code>\n"
@@ -8734,35 +8780,26 @@ async def initiate_payment(
             )
         )
         sent = None
-        cached_qr_id = bot_data.get("qr_file_id")
-        if cached_qr_id:
-            try:
-                sent = await bot.send_photo(
-                    chat_id=chat_id,
-                    photo=cached_qr_id,
-                    caption=caption[:1000],
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=markup,
-                )
-            except TelegramError:
-                bot_data.pop("qr_file_id", None)
-        if sent is None:
-            qr_path = find_qr_path()
-            if qr_path:
-                try:
-                    with open(qr_path, "rb") as qr_file:
+        if not full_credit and payable_inr > 0:
+            if not UPI_ID:
+                log.warning("UPI QR skipped: UPI_ID env not set")
+            else:
+                # Dynamic QR with exact payable amount (after wallet part-pay).
+                qr_png = make_qr_png(upi_qr_payload(payable_inr, ref))
+                if qr_png:
+                    try:
                         sent = await bot.send_photo(
                             chat_id=chat_id,
-                            photo=qr_file,
+                            photo=io.BytesIO(qr_png),
                             caption=caption[:1000],
                             parse_mode=ParseMode.HTML,
                             reply_markup=markup,
                         )
-                    if sent and sent.photo:
-                        bot_data["qr_file_id"] = sent.photo[-1].file_id
-                except Exception as err:
-                    log.warning("Failed sending QR photo: %s", err)
-                    sent = None
+                    except Exception as err:
+                        log.warning("UPI QR send failed, text fallback: %s", err)
+                        sent = None
+                else:
+                    log.warning("UPI QR generation unavailable, text fallback")
         if sent is None:
             sent = await bot.send_message(
                 chat_id=chat_id,
@@ -8777,29 +8814,9 @@ async def initiate_payment(
             crypto_intent = await create_crypto_intent(
                 "order", user_id, payable_inr, ref=ref,
                 network=("bep20" if method == "bep20" else "binance"))
-        markup = InlineKeyboardMarkup(
-            credit_rows
-            + ([[make_btn(f"💳 Pay Full ₹{price_inr} with Tirupati Wallet", callback_data=f"creditpay:{ref}", style="success")]] if full_credit else [[make_btn("🔄 Check Payment Now", callback_data=f"cryptock:{ref}", style="success")], [make_btn("I Have Paid (manual check)", callback_data=f"paid:{ref}")]])
-            + [
-                ([[make_btn("🟡 Open Binance", url="https://app.binance.com/",
-                            style="primary", wide=True)]]
-                 if method == "binance" and not full_credit else [])
-                + [
-                    make_btn(
-                        "Switch to UPI",
-                        callback_data=f"pay:upi:{source}:{item_id}:{quantity}",
-                        style="primary",
-                    ),
-                    make_btn(
-                        "Switch to BEP20" if method == "binance" else "Switch to Binance Pay",
-                        callback_data=f"pay:{'bep20' if method == 'binance' else 'binance'}:{source}:{item_id}:{quantity}",
-                        style="primary",
-                    ),
-                    make_btn("Cancel", callback_data="cancel_order", style="danger"),
-                ],
-                [make_btn(back_label, callback_data=back_cb)],
-            ]
-        )
+        markup = build_payment_markup(
+            method, ref, source, item_id, quantity, price_inr, full_credit,
+            credit_rows, back_label, back_cb)
         if full_credit:
             amount_line = f"Amount: <b>₹{price_inr}</b>"
         elif crypto_intent:
@@ -11022,7 +11039,7 @@ def make_qr_png(payload: str) -> bytes | None:
     try:
         import segno
     except ImportError:
-        log.warning("segno not installed — crypto QR skipped (add to requirements)")
+        log.warning("segno not installed — QR skipped (add segno to requirements)")
         return None
     try:
         buf = io.BytesIO()
