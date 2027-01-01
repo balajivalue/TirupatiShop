@@ -5099,14 +5099,14 @@ async def send_chunks(update: Update, lines: list[str], parse_mode: str | None =
 # === PUBLIC COMMANDS ===
 def approx_usdt_text(price_inr: int) -> str:
     """Approx USDT for an INR price at the current rate (ceiling to cents,
-    matching the base of the exact unique amount shown at checkout)."""
+    matching the plain 2-decimal amount shown at checkout)."""
     try:
         rate = usdt_inr_rate()
     except Exception:
         rate = USD_INR_RATE if USD_INR_RATE > 0 else Decimal("100")
     amt = (Decimal(int(price_inr)) / rate).quantize(
         Decimal("0.01"), rounding="ROUND_CEILING")
-    return format(amt.normalize(), "f")
+    return format(amt, "f")  # always 2dp: 0.40 / 0.25
 
 
 
@@ -8747,7 +8747,7 @@ async def initiate_payment(
                 return False, (f"Wallet short: balance ₹{available}, "
                                f"total ₹{price_inr}. Top up or choose another method.")
         # Amount/method changed on reused order: kill old crypto intents
-        # so an old exact amount can never settle the new total.
+        # so an old amount can never settle the new total.
         if existing and (int(existing.get("amount_inr") or 0) != price_inr
                          or str(existing.get("method") or "") != method_label):
             await cancel_crypto_intents_for_ref(ref)
@@ -8920,7 +8920,7 @@ async def initiate_payment(
             sent = None
             qr_payload = (str(crypto_intent.get("share_link") or "")
                           or crypto_qr_payload(crypto_intent))
-            qr_png = make_qr_png(qr_payload)
+            qr_png = make_qr_png(qr_payload, binance_logo=True)
             if qr_png:
                 try:
                     sent = await bot.send_photo(
@@ -8942,9 +8942,9 @@ async def initiate_payment(
                 amount_line = (
                     f"Order Value: <b>₹{price_inr}</b>\n"
                     + (credit_line if credit_inr else "")
-                    + f"Pay exactly: <code>{crypto_intent['usdt_amount']}</code> <b>USDT</b>\n"
+                    + f"Pay: <code>{format_plain_usdt(intent_plain_amount(crypto_intent))}</code> <b>USDT</b>\n"
                     f"<i>Rate ₹{crypto_intent['rate']}/USDT · {_now_ist} IST. "
-                    "Exact amount identifies your payment — do not round it. "
+                    "Simple amount — memo / sole pending payment identifies it. "
                     "Verified &amp; delivered automatically, usually within a minute.</i>"
                 )
             else:
@@ -8970,11 +8970,11 @@ async def initiate_payment(
                     "Tap <b>Pay with Tirupati Wallet</b> below. No screenshot needed — "
                     "we will approve and deliver right here."
                     if full_credit else
-                    ("Send the exact USDT above on <b>BEP20</b> (scan QR or copy "
+                    ("Send the USDT amount above on <b>BEP20</b> (scan QR or copy "
                      "address). Delivery is automatic after confirmations. "
                      "If it takes over 5 minutes, tap <b>I Have Paid</b> for a manual check."
                      if method == "bep20" else
-                     "Open Binance app → Pay → Send → paste Pay ID + exact "
+                     "Open Binance app → Pay → Send → paste Pay ID + amount + memo "
                      "amount above (or scan QR). Delivery is automatic. "
                      "If it takes over 5 minutes, tap <b>I Have Paid</b> "
                      "for a manual check.")
@@ -10824,8 +10824,9 @@ async def handle_admin_action(
 
 
 # === BINANCE AUTO-VERIFY (crypto) + WALLET TOP-UP ===
-# UPI stays manual. Crypto: buyer pays the EXACT unique USDT amount
-# shown; bot polls Binance (signed, read-only key) Pay history +
+# UPI stays manual. Crypto: buyer pays the plain 2-decimal USDT
+# amount shown (0.40 / 0.25, never exact-tail 0.4001); memo (Binance)
+# or sole-pending amount (BEP20) identifies it. Bot polls Binance Pay +
 # deposit history, matches amount+time window, then auto-delivers
 # (order) or auto-credits wallet (top-up). Mismatch/underpay never
 # auto-delivers: admin gets a review alert. Once-only via intent
@@ -10847,15 +10848,12 @@ def usdt_inr_rate() -> Decimal:
 
 
 def binance_unique_amount(payable_inr: int, rate: Decimal,
-                          taken: set[str]) -> Decimal:
-    """Exact USDT amount with a unique tail so payments are matchable."""
-    base = (Decimal(int(payable_inr)) / rate).quantize(
-        Decimal("0.01"), rounding="ROUND_CEILING")
-    for tail in range(1, 10000):
-        cand = base + Decimal(tail) * Decimal("0.0001")
-        if format(cand.normalize(), "f") not in taken:
-            return cand
-    return base + Decimal("0.9999")
+                          taken: set[str] | None = None) -> Decimal:
+    """Plain 2-decimal USDT amount. No exact-tail (0.4001) ever:
+    simple amounts like 0.40 / 0.25, identified by memo (Binance)
+    or sole-pending amount (BEP20). `taken` ignored, kept for
+    call-site compatibility."""
+    return plain_usdt_amount(payable_inr, rate)
 
 
 def _crypto_intents() -> list[dict]:
@@ -10894,7 +10892,7 @@ async def create_binance_receive_link(amount_usdt: str, memo: str) -> dict | Non
     Payment Assistant API. Receive-only: POST createReceive with
     currency/amount/description(=memo). Returns
     {share_link, qr_image_url} or None on any failure (caller falls
-    back to the exact-amount screen). Never calls payout endpoints."""
+    back to the plain-amount screen). Never calls payout endpoints."""
     if not payment_api_configured():
         return None
     body = {"currency": "USDT", "amount": str(amount_usdt),
@@ -10918,12 +10916,12 @@ async def create_binance_receive_link(amount_usdt: str, memo: str) -> dict | Non
                 headers=headers, content=body_json)
         data = resp.json()
     except Exception as err:
-        log.warning("Binance createReceive failed, exact-amount fallback: %s",
+        log.warning("Binance createReceive failed, plain-amount fallback: %s",
                     err)
         return None
     if not (isinstance(data, dict) and data.get("status") == "SUCCESS"
             and str(data.get("code")) == "000000"):
-        log.warning("Binance createReceive rejected, exact-amount fallback: "
+        log.warning("Binance createReceive rejected, plain-amount fallback: "
                     "code=%s msg=%s",
                     (data or {}).get("code") if isinstance(data, dict) else "?",
                     str((data or {}).get("errorMessage") or "")[:160]
@@ -10944,6 +10942,39 @@ def plain_usdt_amount(payable_inr: int, rate: Decimal) -> Decimal:
         Decimal("0.01"), rounding="ROUND_CEILING")
 
 
+def intent_plain_amount(intent: dict) -> Decimal:
+    """Plain 2-dp amount for an intent, incl. stale exact-tail intents
+    created before the plain-amount rule (0.4001 -> 0.40)."""
+    raw = intent.get("plain_usdt_amount")
+    if raw:
+        try:
+            return Decimal(str(raw)).quantize(Decimal("0.01"))
+        except Exception:
+            pass
+    try:
+        payable = int(intent.get("payable_inr") or 0)
+        rate = Decimal(str(intent.get("rate") or "0"))
+        if payable > 0 and rate > 0:
+            return plain_usdt_amount(payable, rate)
+    except Exception:
+        pass
+    try:
+        return Decimal(str(intent.get("usdt_amount") or "0")).quantize(
+            Decimal("0.01"), rounding="ROUND_DOWN")
+    except Exception:
+        return Decimal("0.00")
+
+
+def format_plain_usdt(amount) -> str:
+    return format(Decimal(str(amount)).quantize(Decimal("0.01")), "f")
+
+
+def _amount_matches_plain(tx_amount: Decimal, plain: Decimal) -> bool:
+    """Plain payment matches; stale exact-tail overpay (<1 cent over
+    plain, e.g. 0.4001 for 0.40) also matches. Underpay never does."""
+    return plain <= tx_amount < plain + Decimal("0.01")
+
+
 def make_payment_memo(taken: set[str]) -> str:
     alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
     for _ in range(200):
@@ -10961,9 +10992,8 @@ def build_binance_pay_caption(intent: dict, ref: str = "",
     """Qamify-style Binance Pay caption: Amount/Memo/Pay ID/Expires table."""
     share_link = str(intent.get("share_link") or "")
     memo = str(intent.get("memo") or "")
-    plain = str(intent.get("plain_usdt_amount")
-                or intent.get("usdt_amount") or "0")
-    exact = str(intent.get("usdt_amount") or plain)
+    plain = format_plain_usdt(intent_plain_amount(intent))
+    exact = plain
     lines = ["💳 <b>BINANCE PAY</b>"]
     if topup_inr:
         lines.append(f"Wallet top-up: <b>₹{topup_inr}</b>")
@@ -10974,15 +11004,14 @@ def build_binance_pay_caption(intent: dict, ref: str = "",
         lines.append(f"Ref: <code>{escape(ref)}</code>")
     if credit_inr:
         lines.append(credit_line.rstrip("\n"))
-    shown_amount = plain if share_link else exact
-    lines += [
-        "",
-        f"Amount: <b>{escape(shown_amount)} USDT</b>   |   "
-        f"Memo: <code>{escape(memo)}</code>",
-        f"Pay ID: <code>{escape(BINANCE_PAY_ID)}</code>   |   "
-        "Expires: <b>30 min</b>",
-        "",
-    ]
+    shown_amount = plain
+    _table = "\n".join([
+        f"Amount    {shown_amount} USDT",
+        f"Memo      {memo}",
+        f"Pay ID    {BINANCE_PAY_ID}",
+        "Expires   30 min",
+    ])
+    lines += ["", f"<pre>{escape(_table)}</pre>", ""]
     if share_link:
         lines += [
             "👉 Tap <b>Open in Binance app &amp; pay</b> — the amount and "
@@ -10994,7 +11023,7 @@ def build_binance_pay_caption(intent: dict, ref: str = "",
         ]
     else:
         lines += [
-            "Open Binance app → Pay → Send → paste Pay ID, pay exactly "
+            "Open Binance app → Pay → Send → paste Pay ID, pay "
             f"<code>{escape(exact)}</code> <b>USDT</b> and add memo "
             f"<code>{escape(memo)}</code> as the note (or scan QR).",
             "✅ Verified &amp; delivered automatically, usually within a minute.",
@@ -11016,28 +11045,35 @@ async def create_crypto_intent(kind: str, buyer_id: int, payable_inr: int,
                     and int(i.get("payable_inr") or 0) == int(payable_inr)
                     and str(i.get("ref") or "") == ref and ref
                     and float(i.get("expires_at") or 0) > time.time()):
-                # Reuse unless it is an old exact-amount intent and the
-                # receive-link API is now configured (upgrade the screen).
+                # Reuse unless receive-link upgrade is now possible.
+                # Stale exact-tail intents are normalised to plain.
                 if not (network == "binance" and payment_api_configured()
                         and not i.get("share_link")):
+                    _plain = format_plain_usdt(intent_plain_amount(i))
+                    if (str(i.get("usdt_amount")) != _plain
+                            or str(i.get("plain_usdt_amount")) != _plain
+                            or i.get("mode") == "exact"):
+                        i["usdt_amount"] = _plain
+                        i["plain_usdt_amount"] = _plain
+                        if i.get("mode") == "exact":
+                            i["mode"] = "plain"
+                        await _save_crypto_intents(intents)
                     return i
                 i["state"] = "cancelled"
-        taken = {str(i.get("usdt_amount")) for i in intents
-                 if i.get("state") == "pending"}
         taken_memos = {str(i.get("memo")) for i in intents
                        if i.get("state") == "pending" and i.get("memo")}
         rate = usdt_inr_rate()
-        amt = binance_unique_amount(payable_inr, rate, taken)
         plain = plain_usdt_amount(payable_inr, rate)
+        amt = plain
         ttl = BINANCE_INTENT_TTL if network == "binance" else CRYPTO_INTENT_TTL
         intent = {
             "id": secrets.token_hex(6), "kind": kind,
             "buyer_id": int(buyer_id), "ref": ref,
             "payable_inr": int(payable_inr),
-            "usdt_amount": format(amt.normalize(), "f"),
+            "usdt_amount": format(amt, "f"),
             "plain_usdt_amount": format(plain, "f"),
             "memo": make_payment_memo(taken_memos),
-            "share_link": "", "qr_image_url": "", "mode": "exact",
+            "share_link": "", "qr_image_url": "", "mode": "plain",
             "rate": str(rate), "created_at": time.time(),
             "expires_at": time.time() + ttl,
             "state": "pending", "tx_id": "", "review_tx": "",
@@ -11112,13 +11148,15 @@ def match_binance_tx(intent: dict, txs: list[dict],
                      plain_unique: bool = False) -> tuple[str, dict | None]:
     """Return ('exact'|'review'|'none', tx).
 
-    Auto-deliver only on: (a) memo + plain amount (receive-link payments
-    carry the memo as note), (b) exact unique-tail amount (fallback
-    screen), or (c) plain amount when this is the ONLY pending Binance
-    intent for that amount (receive-link tx whose note the history API
-    did not expose). Memo with wrong amount -> admin review."""
-    want = Decimal(str(intent.get("usdt_amount") or "0"))
-    plain = Decimal(str(intent.get("plain_usdt_amount") or want))
+    Plain 2-decimal amounts only. Auto-deliver on: (a) memo + plain
+    amount (stale exact-tail overpay <1c also ok), or (b) plain amount
+    when this is the ONLY pending intent for that amount on the network
+    (BEP20 has no memo; Binance history may not expose the note).
+    A plain payment against a stale 0.4001 intent is an exact match,
+    never a mismatch alert. Memo with a truly wrong amount, or a near
+    wrong amount, -> admin review, nothing auto-delivers. Ambiguous
+    plain payment (multiple pending, no memo) is 'none', not review."""
+    plain = intent_plain_amount(intent)
     memo = str(intent.get("memo") or "").strip().upper()
     created_ms = int(float(intent.get("created_at") or 0) * 1000) - 300_000
     expires_ms = int(float(intent.get("expires_at") or 0) * 1000)
@@ -11130,19 +11168,20 @@ def match_binance_tx(intent: dict, txs: list[dict],
             continue
         tx_memo = str(tx.get("memo") or "").strip().upper()
         if memo and tx_memo == memo:
-            if tx["amount"] == plain or tx["amount"] == want:
+            if _amount_matches_plain(tx["amount"], plain):
                 return "exact", tx
             review = tx
             continue
-        if tx["amount"] == want:
+        if tx_memo:
+            continue
+        if plain_unique and _amount_matches_plain(tx["amount"], plain):
             return "exact", tx
-        if (plain_unique and intent.get("mode") == "receive_link"
-                and tx["amount"] == plain and not tx_memo):
-            return "exact", tx
-        if abs(tx["amount"] - want) <= max(Decimal("0.05"), want * Decimal("0.02")):
+        if tx["amount"] == plain:
+            continue
+        if abs(tx["amount"] - plain) <= max(Decimal("0.05"),
+                                            plain * Decimal("0.02")):
             review = review or tx
     return ("review", review) if review else ("none", None)
-
 
 async def _binance_signed_get(path: str, params: dict):
     # Try read-only pair first, then payment pair: env pairing mistakes
@@ -11302,57 +11341,63 @@ async def check_binance_payments(bot=None, txs: list[dict] | None = None) -> int
         changed = False
         plain_counts: dict[str, int] = {}
         for _i in pending:
-            _p = str(_i.get("plain_usdt_amount") or _i.get("usdt_amount"))
+            _p = format_plain_usdt(intent_plain_amount(_i))
             plain_counts[_p] = plain_counts.get(_p, 0) + 1
-        for intent in pending:
-            _p = str(intent.get("plain_usdt_amount")
-                     or intent.get("usdt_amount"))
-            verdict, tx = match_binance_tx(
-                intent, txs, used, plain_unique=plain_counts.get(_p, 0) == 1)
-            if verdict == "exact" and tx:
-                intent["state"] = "matched"
-                intent["tx_id"] = tx["tx_id"]
-                used.add(tx["tx_id"])
-                changed = True
-                settled += 1
-                await _save_crypto_intents(intents)
-                buyer_id = int(intent["buyer_id"])
-                if intent.get("kind") == "topup":
-                    new_bal = await db_adjust_credit(
-                        buyer_id, int(intent["payable_inr"]),
-                        entry_type="crypto_topup",
-                        note=f"Crypto top-up {intent['usdt_amount']} USDT ({intent.get('network', 'binance')})",
-                        idempotency_key=f"topup:{tx['tx_id']}")
+        # Two passes: settle every exact match first so a payment that
+        # belongs to one intent never raises a mismatch alert on another.
+        for _phase in ("exact", "review"):
+            for intent in pending:
+                if intent.get("state") != "pending":
+                    continue
+                _p = format_plain_usdt(intent_plain_amount(intent))
+                verdict, tx = match_binance_tx(
+                    intent, txs, used, plain_unique=plain_counts.get(_p, 0) == 1)
+                if verdict != _phase:
+                    continue
+                if verdict == "exact" and tx:
+                    intent["state"] = "matched"
+                    intent["tx_id"] = tx["tx_id"]
+                    used.add(tx["tx_id"])
+                    changed = True
+                    settled += 1
+                    await _save_crypto_intents(intents)
+                    buyer_id = int(intent["buyer_id"])
+                    if intent.get("kind") == "topup":
+                        new_bal = await db_adjust_credit(
+                            buyer_id, int(intent["payable_inr"]),
+                            entry_type="crypto_topup",
+                            note=f"Crypto top-up {format_plain_usdt(intent_plain_amount(intent))} USDT ({intent.get('network', 'binance')})",
+                            idempotency_key=f"topup:{tx['tx_id']}")
+                        try:
+                            await notify_bot.send_message(
+                                chat_id=buyer_id,
+                                text=(f"<b>✅ Wallet topped up!</b>\n"
+                                      f"Added: <b>₹{int(intent['payable_inr'])}</b>\n"
+                                      f"Tirupati Wallet balance: <b>₹{new_bal}</b>"),
+                                parse_mode=ParseMode.HTML)
+                        except Exception:
+                            pass
+                    else:
+                        ref = str(intent.get("ref") or "")
+                        if await confirm_payment(ref, via=f"{intent.get('network', 'binance')}_auto"):
+                            await _deliver_paid_order(notify_bot, ref)
+                elif verdict == "review" and tx and intent.get("review_tx") != tx["tx_id"]:
+                    intent["review_tx"] = tx["tx_id"]
+                    changed = True
                     try:
                         await notify_bot.send_message(
-                            chat_id=buyer_id,
-                            text=(f"<b>✅ Wallet topped up!</b>\n"
-                                  f"Added: <b>₹{int(intent['payable_inr'])}</b>\n"
-                                  f"Tirupati Wallet balance: <b>₹{new_bal}</b>"),
+                            chat_id=ADMIN_ID,
+                            text=("<b>⚠️ Crypto amount mismatch — review needed</b>\n"
+                                  f"Kind: {escape(str(intent.get('kind')))} · "
+                                  f"Ref: <code>{escape(str(intent.get('ref') or '-'))}</code>\n"
+                                  f"Buyer: <code>{int(intent['buyer_id'])}</code>\n"
+                                  f"Expected: <b>{format_plain_usdt(intent_plain_amount(intent))} USDT</b>\n"
+                                  f"Received: <b>{tx['amount']} USDT</b>\n"
+                                  "Nothing auto-delivered. Check the payment, then approve "
+                                  "manually or ask buyer to pay the difference."),
                             parse_mode=ParseMode.HTML)
                     except Exception:
                         pass
-                else:
-                    ref = str(intent.get("ref") or "")
-                    if await confirm_payment(ref, via=f"{intent.get('network', 'binance')}_auto"):
-                        await _deliver_paid_order(notify_bot, ref)
-            elif verdict == "review" and tx and intent.get("review_tx") != tx["tx_id"]:
-                intent["review_tx"] = tx["tx_id"]
-                changed = True
-                try:
-                    await notify_bot.send_message(
-                        chat_id=ADMIN_ID,
-                        text=("<b>⚠️ Crypto amount mismatch — review needed</b>\n"
-                              f"Kind: {escape(str(intent.get('kind')))} · "
-                              f"Ref: <code>{escape(str(intent.get('ref') or '-'))}</code>\n"
-                              f"Buyer: <code>{int(intent['buyer_id'])}</code>\n"
-                              f"Expected exact: <b>{escape(str(intent['usdt_amount']))} USDT</b>\n"
-                              f"Received: <b>{tx['amount']} USDT</b>\n"
-                              "Nothing auto-delivered. Check the payment, then approve "
-                              "manually or ask buyer to pay the difference."),
-                        parse_mode=ParseMode.HTML)
-                except Exception:
-                    pass
         if changed:
             await _save_crypto_intents(intents)
         return settled
@@ -11376,20 +11421,53 @@ async def cancel_crypto_intents_for_ref(ref: str) -> int:
 
 
 def crypto_qr_payload(intent: dict) -> str:
-    amt = str(intent.get("usdt_amount") or "0")
+    amt = format_plain_usdt(intent_plain_amount(intent))
     if str(intent.get("network") or "binance") == "bep20":
         wei = int(Decimal(amt) * (Decimal(10) ** 18))
         return (f"ethereum:{BEP20_USDT_CONTRACT}@56/transfer"
                 f"?address={BEP20_USDT_ADDRESS}&uint256={wei}")
     if intent.get("share_link"):
         return str(intent["share_link"])
-    # Fallback (no Payment Assistant keys): Pay ID + exact amount + memo.
+    # Fallback (no Payment Assistant keys): Pay ID + plain amount + memo.
     memo = str(intent.get("memo") or "")
     return (f"Binance Pay ID: {BINANCE_PAY_ID}\nAmount: {amt} USDT"
             + (f"\nMemo: {memo}" if memo else ""))
 
 
-def make_qr_png(payload: str) -> bytes | None:
+def _overlay_binance_logo(png: bytes) -> bytes:
+    """Centre Binance-style yellow/black diamond logo on QR.
+    Conservative ~20% centre patch; QR uses error level H so it
+    stays decodable. Any failure returns original PNG."""
+    try:
+        from PIL import Image, ImageDraw
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        w, h = img.size
+        patch = int(min(w, h) * 0.22)
+        x0, y0 = (w - patch) // 2, (h - patch) // 2
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle([x0, y0, x0 + patch, y0 + patch],
+                            radius=patch // 6, fill=(255, 255, 255))
+        cx, cy = w // 2, h // 2
+        yellow, black = (240, 185, 11), (0, 0, 0)
+        # black disc behind diamonds for contrast
+        r = patch // 2 - 4
+        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=black)
+        def diamond(cx_, cy_, size):
+            d.polygon([(cx_, cy_ - size), (cx_ + size, cy_),
+                       (cx_, cy_ + size), (cx_ - size, cy_)], fill=yellow)
+        diamond(cx, cy, patch // 5)
+        off, small = int(patch * 0.30), max(3, patch // 11)
+        for dx, dy in ((0, -off), (0, off), (-off, 0), (off, 0)):
+            diamond(cx + dx, cy + dy, small)
+        out = io.BytesIO()
+        img.save(out, format="PNG")
+        return out.getvalue()
+    except Exception as err:
+        log.warning("QR logo overlay skipped: %s", err)
+        return png
+
+
+def make_qr_png(payload: str, binance_logo: bool = False) -> bytes | None:
     try:
         import segno
     except ImportError:
@@ -11397,8 +11475,10 @@ def make_qr_png(payload: str) -> bytes | None:
         return None
     try:
         buf = io.BytesIO()
-        segno.make(payload, error="m").save(buf, kind="png", scale=8, border=2)
-        return buf.getvalue()
+        # Big QR, high error correction (logo centre safe).
+        segno.make(payload, error="h").save(buf, kind="png", scale=12, border=2)
+        png = buf.getvalue()
+        return _overlay_binance_logo(png) if binance_logo else png
     except Exception as err:
         log.warning("QR generation failed: %s", err)
         return None
@@ -11474,7 +11554,7 @@ async def fetch_bep20_txs() -> list[dict]:
 
 
 async def check_bep20_payments(bot=None, txs: list[dict] | None = None) -> int:
-    """Watch BEP20 USDT transfers; exact unique amount auto-delivers."""
+    """Watch BEP20 USDT transfers; plain amount, sole-pending auto-delivers."""
     if not BEP20_USDT_ADDRESS:
         return 0
     notify_bot = bot or (_bot_app_ref.bot if _bot_app_ref is not None else None)
@@ -11496,50 +11576,61 @@ async def check_bep20_payments(bot=None, txs: list[dict] | None = None) -> int:
         used = {str(i.get("tx_id")) for i in intents if i.get("tx_id")}
         settled = 0
         changed = False
-        for intent in pending:
-            verdict, tx = match_binance_tx(intent, txs, used)
-            if verdict == "exact" and tx:
-                intent["state"] = "matched"
-                intent["tx_id"] = tx["tx_id"]
-                used.add(tx["tx_id"])
-                changed = True
-                settled += 1
-                await _save_crypto_intents(intents)
-                buyer_id = int(intent["buyer_id"])
-                if intent.get("kind") == "topup":
-                    new_bal = await db_adjust_credit(
-                        buyer_id, int(intent["payable_inr"]),
-                        entry_type="crypto_topup",
-                        note=f"BEP20 top-up {intent['usdt_amount']} USDT",
-                        idempotency_key=f"topup:{tx['tx_id']}")
+        plain_counts: dict[str, int] = {}
+        for _i in pending:
+            _p = format_plain_usdt(intent_plain_amount(_i))
+            plain_counts[_p] = plain_counts.get(_p, 0) + 1
+        for _phase in ("exact", "review"):
+            for intent in pending:
+                if intent.get("state") != "pending":
+                    continue
+                _p = format_plain_usdt(intent_plain_amount(intent))
+                verdict, tx = match_binance_tx(
+                    intent, txs, used, plain_unique=plain_counts.get(_p, 0) == 1)
+                if verdict != _phase:
+                    continue
+                if verdict == "exact" and tx:
+                    intent["state"] = "matched"
+                    intent["tx_id"] = tx["tx_id"]
+                    used.add(tx["tx_id"])
+                    changed = True
+                    settled += 1
+                    await _save_crypto_intents(intents)
+                    buyer_id = int(intent["buyer_id"])
+                    if intent.get("kind") == "topup":
+                        new_bal = await db_adjust_credit(
+                            buyer_id, int(intent["payable_inr"]),
+                            entry_type="crypto_topup",
+                            note=f"BEP20 top-up {format_plain_usdt(intent_plain_amount(intent))} USDT",
+                            idempotency_key=f"topup:{tx['tx_id']}")
+                        try:
+                            await notify_bot.send_message(
+                                chat_id=buyer_id,
+                                text=(f"<b>✅ Wallet topped up!</b>\n"
+                                      f"Added: <b>₹{int(intent['payable_inr'])}</b>\n"
+                                      f"Tirupati Wallet balance: <b>₹{new_bal}</b>"),
+                                parse_mode=ParseMode.HTML)
+                        except Exception:
+                            pass
+                    else:
+                        ref = str(intent.get("ref") or "")
+                        if await confirm_payment(ref, via="bep20_auto"):
+                            await _deliver_paid_order(notify_bot, ref)
+                elif verdict == "review" and tx and intent.get("review_tx") != tx["tx_id"]:
+                    intent["review_tx"] = tx["tx_id"]
+                    changed = True
                     try:
                         await notify_bot.send_message(
-                            chat_id=buyer_id,
-                            text=(f"<b>✅ Wallet topped up!</b>\n"
-                                  f"Added: <b>₹{int(intent['payable_inr'])}</b>\n"
-                                  f"Tirupati Wallet balance: <b>₹{new_bal}</b>"),
+                            chat_id=ADMIN_ID,
+                            text=("<b>⚠️ BEP20 amount mismatch — review needed</b>\n"
+                                  f"Ref: <code>{escape(str(intent.get('ref') or '-'))}</code>\n"
+                                  f"Buyer: <code>{int(intent['buyer_id'])}</code>\n"
+                                  f"Expected: <b>{format_plain_usdt(intent_plain_amount(intent))} USDT</b>\n"
+                                  f"Received: <b>{tx['amount']} USDT</b>\n"
+                                  "Nothing auto-delivered."),
                             parse_mode=ParseMode.HTML)
                     except Exception:
                         pass
-                else:
-                    ref = str(intent.get("ref") or "")
-                    if await confirm_payment(ref, via="bep20_auto"):
-                        await _deliver_paid_order(notify_bot, ref)
-            elif verdict == "review" and tx and intent.get("review_tx") != tx["tx_id"]:
-                intent["review_tx"] = tx["tx_id"]
-                changed = True
-                try:
-                    await notify_bot.send_message(
-                        chat_id=ADMIN_ID,
-                        text=("<b>⚠️ BEP20 amount mismatch — review needed</b>\n"
-                              f"Ref: <code>{escape(str(intent.get('ref') or '-'))}</code>\n"
-                              f"Buyer: <code>{int(intent['buyer_id'])}</code>\n"
-                              f"Expected exact: <b>{escape(str(intent['usdt_amount']))} USDT</b>\n"
-                              f"Received: <b>{tx['amount']} USDT</b>\n"
-                              "Nothing auto-delivered."),
-                        parse_mode=ParseMode.HTML)
-                except Exception:
-                    pass
         if changed:
             await _save_crypto_intents(intents)
         return settled
@@ -11615,7 +11706,7 @@ async def handle_topup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             make_btn("❌ Cancel", callback_data="wallet", style="danger"),
         ])
         markup = InlineKeyboardMarkup(rows)
-        qr_png = make_qr_png(crypto_qr_payload(intent))
+        qr_png = make_qr_png(crypto_qr_payload(intent), binance_logo=True)
         await query.answer()
         if qr_png and query.message:
             try:
@@ -11637,9 +11728,8 @@ async def handle_topup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     text = (
         f"<b>💳 Wallet Top-up ({title})</b>\n\n"
         f"Wallet credit: <b>₹{amount}</b>\n"
-        f"Pay exactly: <code>{intent['usdt_amount']}</code> <b>USDT</b>\n"
-        f"<i>Rate ₹{rate}/USDT · {now_ist} IST · exact amount identifies "
-        "your payment, do not round it.</i>\n\n"
+        f"Pay: <code>{format_plain_usdt(intent_plain_amount(intent))}</code> <b>USDT</b>\n"
+        f"<i>Rate ₹{rate}/USDT · {now_ist} IST · simple 2-decimal amount.</i>\n\n"
         + dest
         + "Scan QR or copy address above. "
         + "Wallet is credited automatically "
